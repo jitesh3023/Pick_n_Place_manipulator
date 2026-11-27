@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="ur5e_robotiq">
+  <xacro:arg name="sim" default="mock"/>
+
+  <!-- Module 1 robot: UR5e + 2F-85 + grasp_tcp -->
+  <xacro:include filename="$(find ur5e_robotiq_description)/urdf/ur5e_robotiq.urdf.xacro"/>
+
+  <xacro:macro name="ctrl_joint" params="name initial">
+    <joint name="${name}">
+      <command_interface name="position"/>
+      <state_interface name="position">
+        <param name="initial_value">${initial}</param>
+      </state_interface>
+      <state_interface name="velocity"/>
+    </joint>
+  </xacro:macro>
+
+  <ros2_control name="ur5e_robotiq_system" type="system">
+    <hardware>
+      <xacro:if value="${'$(arg sim)' == 'mock'}">
+        <plugin>mock_components/GenericSystem</plugin>
+      </xacro:if>
+      <xacro:if value="${'$(arg sim)' == 'isaac'}">
+        <plugin>topic_based_ros2_control/TopicBasedSystem</plugin>
+        <param name="joint_commands_topic">/isaac_joint_commands</param>
+        <param name="joint_states_topic">/isaac_joint_states</param>
+      </xacro:if>
+    </hardware>
+
+    <!-- Arm starts in a UR "home" pose instead of stretched out flat -->
+    <xacro:ctrl_joint name="shoulder_pan_joint"  initial="0.0"/>
+    <xacro:ctrl_joint name="shoulder_lift_joint" initial="-1.57"/>
+    <xacro:ctrl_joint name="elbow_joint"         initial="1.57"/>
+    <xacro:ctrl_joint name="wrist_1_joint"       initial="-1.57"/>
+    <xacro:ctrl_joint name="wrist_2_joint"       initial="-1.57"/>
+    <xacro:ctrl_joint name="wrist_3_joint"       initial="0.0"/>
+
+    <!-- Gripper: only the main knuckle; the other finger joints are mimic joints -->
+    <xacro:ctrl_joint name="robotiq_85_left_knuckle_joint" initial="0.0"/>
+  </ros2_control>
+</robot>
