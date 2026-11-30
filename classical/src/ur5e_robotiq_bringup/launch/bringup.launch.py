@@ -4,6 +4,7 @@ from launch.substitutions import Command, FindExecutable, LaunchConfiguration, P
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
+from launch.conditions import IfCondition
 
 def generate_launch_description():
     sim = LaunchConfiguration('sim')
@@ -16,8 +17,9 @@ def generate_launch_description():
         value_type=str)
 
     return LaunchDescription([DeclareLaunchArgument("sim", default_value="mock"),
+                              DeclareLaunchArgument("rviz", default_value="true"),
                               Node(package="robot_state_publisher", executable="robot_state_publisher", parameters=[{"robot_description": robot_description}]), 
                               Node(package="controller_manager", executable="ros2_control_node", parameters=[controllers]),
                               Node(package="controller_manager", executable="spawner", arguments=["joint_state_broadcaster", "arm_controller", "gripper_controller"]),
-                              Node(package="rviz2", executable="rviz2", arguments=["-d", rviz_config]),
+                              Node(package="rviz2", executable="rviz2", arguments=["-d", rviz_config], condition=IfCondition(LaunchConfiguration("rviz"))),
     ])
