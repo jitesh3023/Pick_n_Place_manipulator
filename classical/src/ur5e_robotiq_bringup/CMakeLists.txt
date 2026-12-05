@@ -27,4 +27,8 @@ install(DIRECTORY urdf config launch
   DESTINATION share/${PROJECT_NAME}/
 )
 
+install(PROGRAMS scripts/export_isaac_urdf.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_package()

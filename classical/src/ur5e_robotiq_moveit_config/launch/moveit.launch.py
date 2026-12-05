@@ -1,35 +1,46 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from moveit_configs_utils import MoveItConfigsBuilder
 
-def generate_launch_description():
+def launch_setup(context):
+    sim = LaunchConfiguration("sim").perform(context)
+    use_sim_time = sim == "isaac"
     bringup = get_package_share_directory('ur5e_robotiq_bringup')
     moveit_pkg = get_package_share_directory('ur5e_robotiq_moveit_config')
 
     moveit_config = (MoveItConfigsBuilder("ur5e_robotiq", package_name="ur5e_robotiq_moveit_config")
                     .robot_description(
                         file_path = os.path.join(bringup, "urdf", "ur5e_robotiq_control.urdf.xacro"),
-                        mappings = {"sim": "mock"}
+                        mappings = {"sim": sim}
                     )
                     .planning_pipelines(pipelines=["ompl"]) # ompl (open motion planning library) is the default pathfinding engine
+                    .sensors_3d(file_path="config/sensors_3d.yaml")
                     .to_moveit_configs()
     )
-    return LaunchDescription([
+    return [
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(bringup, "launch", "bringup.launch.py")),
-            launch_arguments={"sim": "mock", "rviz": "false"}.items()),
+            launch_arguments={"sim": sim, "rviz": "false", "use_sim_time": str(use_sim_time)}.items()),
         Node(package="moveit_ros_move_group",
              executable="move_group",
              output="screen",
-             parameters=[moveit_config.to_dict()]
+             parameters=[moveit_config.to_dict(), {"use_sim_time": use_sim_time},
+                         {"octomap_frame": "world", "octomap_resolution": 0.02}]
         ),
         Node(package="rviz2",
              executable="rviz2",
              output="log",
              arguments=["-d", os.path.join(moveit_pkg, "config", "moveit.rviz")],
-             parameters=[moveit_config.robot_description, moveit_config.robot_description_semantic, moveit_config.robot_description_kinematics, moveit_config.planning_pipelines, moveit_config.joint_limits]),
+             parameters=[moveit_config.robot_description, moveit_config.robot_description_semantic, moveit_config.robot_description_kinematics, moveit_config.planning_pipelines, moveit_config.joint_limits, {"use_sim_time": use_sim_time}]),
+    ]
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument("sim", default_value="mock", choices=["mock", "isaac"]),
+        OpaqueFunction(function=launch_setup),
     ])
