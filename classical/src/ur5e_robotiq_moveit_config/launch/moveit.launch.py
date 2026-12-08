@@ -30,7 +30,12 @@ def launch_setup(context):
              executable="move_group",
              output="screen",
              parameters=[moveit_config.to_dict(), {"use_sim_time": use_sim_time},
-                         {"octomap_frame": "world", "octomap_resolution": 0.02}]
+                         {"octomap_frame": "world", "octomap_resolution": 0.02},
+                         # Module 7: lets MTC send its solutions to move_group for execution
+                         {"capabilities": "move_group/ExecuteTaskSolutionCapability"},
+                         # the fingers stop on the object short of the planned "close" position,
+                         # so don't reject the next gripper motion for not starting at 0.7 rad
+                         {"trajectory_execution.allowed_start_tolerance_joints.robotiq_85_left_knuckle_joint": 0.8}]
         ),
         Node(package="rviz2",
              executable="rviz2",

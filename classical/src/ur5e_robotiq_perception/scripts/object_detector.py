@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Text query -> Florence-2 box in the RGB image -> 3D box from depth -> MoveIt collision object.
+
+Service: /detect_object (ur5e_robotiq_perception/srv/DetectObject)
+    ros2 service call /detect_object ur5e_robotiq_perception/srv/DetectObject "{query: 'red cube'}"
+
+Assumes objects rest on a horizontal surface at height `support_z` in `target_frame`,
+seen from above (Module 5 top-down camera). Only the visible top face is measured,
+so the box is extended down to the surface.
+"""
+import math
+import re
+import threading
+import time
+
+import cv2
+import numpy as np
+import rclpy
+import torch
+from cv_bridge import CvBridge
+from geometry_msgs.msg import Pose, PoseStamped, Vector3
+from moveit_msgs.msg import CollisionObject, PlanningScene
+from moveit_msgs.srv import ApplyPlanningScene
+from PIL import Image as PILImage
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image
+from shape_msgs.msg import SolidPrimitive
+from tf2_ros import Buffer, TransformListener
+from transformers import AutoProcessor, Florence2ForConditionalGeneration
+
+from ur5e_robotiq_perception.srv import DetectObject
+
+TASK = "<OPEN_VOCABULARY_DETECTION>"
+
+# OpenCV HSV ranges (H 0-179). Each colour is a list of (lower, upper) bounds.
+COLOURS = {
+    "red":    [((0, 100, 60), (10, 255, 255)), ((170, 100, 60), (179, 255, 255))],
+    "orange": [((11, 100, 60), (22, 255, 255))],
+    "yellow": [((23, 100, 60), (34, 255, 255))],
+    "green":  [((35, 80, 40), (85, 255, 255))],
+    "cyan":   [((86, 80, 40), (95, 255, 255))],
+    "blue":   [((96, 80, 40), (130, 255, 255))],
+    "purple": [((131, 60, 40), (160, 255, 255))],
+    "pink":   [((161, 60, 60), (169, 255, 255))],
+    "white":  [((0, 0, 200), (179, 40, 255))],
+    "black":  [((0, 0, 0), (179, 255, 50))],
+    "grey":   [((0, 0, 60), (179, 40, 199))],
+}
+COLOURS["gray"] = COLOURS["grey"]
+
+
+def quat_to_matrix(q):
+    x, y, z, w = q.x, q.y, q.z, q.w
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+class ObjectDetector(Node):
+    def __init__(self):
+        super().__init__("object_detector")
+        p = self.declare_parameter
+        self.model_id = p("model_id", "florence-community/Florence-2-base").value
+        torch.set_num_threads(p("num_threads", 8).value)
+        rgb_topic = p("rgb_topic", "/camera/rgb").value
+        depth_topic = p("depth_topic", "/camera/depth").value
+        info_topic = p("camera_info_topic", "/camera/camera_info").value
+        self.target_frame = p("target_frame", "world").value
+        self.support_z = p("support_z", 0.0).value
+        self.min_height = p("min_height", 0.01).value
+        self.min_points = p("min_points", 50).value
+        self.min_colour_fraction = p("min_colour_fraction", 0.2).value
+
+        self.get_logger().info(f"Loading {self.model_id} on CPU ...")
+        t = time.time()
+        self.processor = AutoProcessor.from_pretrained(self.model_id)
+        self.model = Florence2ForConditionalGeneration.from_pretrained(
+            self.model_id, torch_dtype=torch.float32).eval()
+        self.get_logger().info(f"Model loaded in {time.time() - t:.1f} s")
+
+        self.bridge = CvBridge()
+        self.rgb = self.depth = self.info = None
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        # Subscriptions and the planning-scene client must keep running while the
+        # service callback blocks on inference, hence separate callback groups.
+        io_group = ReentrantCallbackGroup()
+        self.create_subscription(Image, rgb_topic, self._on_rgb, 1, callback_group=io_group)
+        self.create_subscription(Image, depth_topic, self._on_depth, 1, callback_group=io_group)
+        self.create_subscription(CameraInfo, info_topic, self._on_info, 1, callback_group=io_group)
+        self.scene_client = self.create_client(ApplyPlanningScene, "/apply_planning_scene",
+                                               callback_group=io_group)
+        self.debug_pub = self.create_publisher(Image, "~/debug_image", 1)
+        self.create_service(DetectObject, "/detect_object", self._on_detect,
+                            callback_group=MutuallyExclusiveCallbackGroup())
+        self.get_logger().info("Ready: /detect_object")
+
+    def _on_rgb(self, msg):
+        self.rgb = msg
+
+    def _on_depth(self, msg):
+        self.depth = msg
+
+    def _on_info(self, msg):
+        self.info = msg
+
+    def _ground(self, rgb, query):
+        image = PILImage.fromarray(rgb)
+        inputs = self.processor(text=TASK + query, images=image, return_tensors="pt")
+        with torch.inference_mode():
+            ids = self.model.generate(input_ids=inputs["input_ids"], pixel_values=inputs["pixel_values"],
+                                      max_new_tokens=128, num_beams=1, do_sample=False)
+        text = self.processor.batch_decode(ids, skip_special_tokens=False)[0]
+        result = self.processor.post_process_generation(text, task=TASK, image_size=image.size)[TASK]
+        return [[int(round(v)) for v in b] for b in result["bboxes"]]
+
+    def _on_detect(self, req, res):
+        query = req.query.strip().lower()
+        if not query:
+            res.message = "empty query"
+            return res
+        if self.rgb is None or self.depth is None or self.info is None:
+            res.message = "no RGB/depth/camera_info received yet (is Isaac playing?)"
+            return res
+        rgb_msg, depth_msg, info = self.rgb, self.depth, self.info
+        rgb = self.bridge.imgmsg_to_cv2(rgb_msg, "rgb8")
+        depth = self.bridge.imgmsg_to_cv2(depth_msg).astype(np.float32)
+        if depth_msg.encoding == "16UC1":
+            depth /= 1000.0
+        if depth.shape[:2] != rgb.shape[:2]:
+            res.message = f"RGB {rgb.shape[:2]} and depth {depth.shape[:2]} sizes differ"
+            return res
+
+        t = time.time()
+        boxes = self._ground(rgb, query)
+        self.get_logger().info(f"'{query}': {len(boxes)} box(es) in {time.time() - t:.1f} s: {boxes}")
+        if not boxes:
+            res.message = f"Florence-2 found nothing for '{query}'"
+            return res
+        x0, y0, x1, y1 = boxes[0]
+        h, w = depth.shape
+        x0, x1 = max(0, min(x0, x1)), min(w, max(x0, x1))
+        y0, y1 = max(0, min(y0, y1)), min(h, max(y0, y1))
+        res.bbox = [x0, y0, x1, y1]
+
+        # Florence-2 always grounds the phrase somewhere, so check colour words ourselves.
+        # The colour mask also selects the object's own pixels for the 3D step.
+        mask = np.zeros((h, w), bool)
+        mask[y0:y1, x0:x1] = True
+        colour_words = [c for c in re.findall(r"[a-z]+", query) if c in COLOURS]
+        if colour_words:
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            colour_mask = np.zeros((h, w), bool)
+            for lo, hi in COLOURS[colour_words[0]]:
+                colour_mask |= cv2.inRange(hsv, np.array(lo), np.array(hi)) > 0
+            fraction = colour_mask[mask].mean() if mask.any() else 0.0
+            if fraction < self.min_colour_fraction:
+                self._publish_debug(rgb, res.bbox, query, ok=False)
+                res.message = (f"no {colour_words[0]} object found for '{query}' "
+                               f"(Florence-2 box {res.bbox} is {fraction:.0%} {colour_words[0]})")
+                return res
+            mask &= colour_mask
+
+        points, err = self._points_in_target(depth, mask, info, depth_msg.header.frame_id)
+        if err:
+            res.message = err
+            return res
+        points = points[points[:, 2] > self.support_z + self.min_height]
+        if len(points) < self.min_points:
+            self._publish_debug(rgb, res.bbox, query, ok=False)
+            res.message = (f"only {len(points)} 3D points above the surface inside box {res.bbox} "
+                           f"(need {self.min_points})")
+            return res
+
+        pose, size = self._fit_box(points)
+        res.pose = PoseStamped()
+        res.pose.header.frame_id = self.target_frame
+        res.pose.header.stamp = depth_msg.header.stamp
+        res.pose.pose = pose
+        res.size = size
+        res.object_id = re.sub(r"[^a-z0-9]+", "_", query).strip("_")
+        self._publish_debug(rgb, res.bbox, query, ok=True)
+
+        summary = (f"'{query}' at ({pose.position.x:.3f}, {pose.position.y:.3f}, {pose.position.z:.3f}) "
+                   f"size ({size.x:.3f}, {size.y:.3f}, {size.z:.3f}) m")
+        if req.dry_run:
+            res.success, res.message = True, summary + " (dry run)"
+            return res
+        ok, err = self._add_to_scene(res.object_id, res.pose, size)
+        res.success = ok
+        res.message = summary + (f", added to planning scene as '{res.object_id}'" if ok else f", but {err}")
+        self.get_logger().info(res.message)
+        return res
+
+    def _points_in_target(self, depth, mask, info, camera_frame):
+        v, u = np.nonzero(mask)
+        z = depth[v, u]
+        valid = np.isfinite(z) & (z > 0)
+        u, v, z = u[valid], v[valid], z[valid]
+        fx, fy, cx, cy = info.k[0], info.k[4], info.k[2], info.k[5]
+        cam = np.stack([(u - cx) * z / fx, (v - cy) * z / fy, z], axis=1)
+        frame = camera_frame or info.header.frame_id
+        try:
+            tf = self.tf_buffer.lookup_transform(self.target_frame, frame, Time())
+        except Exception as e:  # noqa: BLE001 - report any TF failure to the caller
+            return None, f"no TF {self.target_frame} <- {frame}: {e}"
+        r = quat_to_matrix(tf.transform.rotation)
+        tr = tf.transform.translation
+        return cam @ r.T + np.array([tr.x, tr.y, tr.z]), None
+
+    def _fit_box(self, points):
+        xy = points[:, :2]
+        lo, hi = np.percentile(xy, 1, axis=0), np.percentile(xy, 99, axis=0)
+        xy = xy[np.all((xy >= lo) & (xy <= hi), axis=1)].astype(np.float32)
+        (cx, cy), (sx, sy), angle = cv2.minAreaRect(xy)
+        top = float(np.percentile(points[:, 2], 98))
+        yaw = math.radians(angle)
+        pose = Pose()
+        pose.position.x, pose.position.y = float(cx), float(cy)
+        pose.position.z = (top + self.support_z) / 2.0
+        pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        return pose, Vector3(x=float(sx), y=float(sy), z=top - self.support_z)
+
+    def _add_to_scene(self, object_id, pose, size):
+        if not self.scene_client.wait_for_service(timeout_sec=2.0):
+            return False, "/apply_planning_scene is not available (is move_group running?)"
+        obj = CollisionObject()
+        obj.header.frame_id = pose.header.frame_id
+        obj.id = object_id
+        obj.pose = pose.pose
+        box = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x, size.y, size.z])
+        obj.primitives.append(box)
+        obj.primitive_poses.append(Pose())  # relative to obj.pose
+        obj.operation = CollisionObject.ADD  # ADD with an existing id replaces it
+        scene = PlanningScene(is_diff=True)
+        scene.world.collision_objects.append(obj)
+
+        done = threading.Event()
+        future = self.scene_client.call_async(ApplyPlanningScene.Request(scene=scene))
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(5.0):
+            return False, "/apply_planning_scene timed out"
+        if not future.result().success:
+            return False, "move_group rejected the planning scene update"
+        return True, ""
+
+    def _publish_debug(self, rgb, bbox, label, ok):
+        img = rgb.copy()
+        colour = (0, 255, 0) if ok else (255, 0, 0)
+        cv2.rectangle(img, (bbox[0], bbox[1]), (bbox[2], bbox[3]), colour, 2)
+        cv2.putText(img, label, (bbox[0], max(15, bbox[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)
+        msg = self.bridge.cv2_to_imgmsg(img, "rgb8")
+        msg.header.frame_id = self.rgb.header.frame_id
+        self.debug_pub.publish(msg)
+
+
+def main():
+    rclpy.init()
+    node = ObjectDetector()
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

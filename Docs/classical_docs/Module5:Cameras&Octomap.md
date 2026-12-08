@@ -110,4 +110,21 @@ Check:  ros2 control list_controllers      -> all 3 must be active
 Fix:    Press Play in Isaac first, then launch. (bringup.launch.py now waits up to 30 s with --switch-timeout 30.)
         If it already happened, with Isaac playing:
         ros2 run controller_manager spawner joint_state_broadcaster arm_controller gripper_controller
-Then in RViz: MotionPlanning → Planning → Clear octomap (old arm voxels stay until cleared), and set Start State to <current>.
+Then in RViz: MotionPlanning → Planning → Clear octomap (old arm voxels stay until cleared), and set Start State to <current>, Goal State to <up>.
+
+Troubleshooting: "Missing transform for shape mesh with handle N" keeps repeating (controllers are active)
+Cause: the camera's timestamps lag Isaac's /clock. The Camera graph shortcut creates its publishers with resetSimulationTimeOnStop = True, so camera time restarts at 0 on every Stop, while /clock and the joint states keep counting. After Stop → Play, every point cloud is stamped (time before the Stop) seconds in the past. Once that is more than 10 s, move_group's TF buffer no longer has the arm pose at the cloud's stamp, so the self-filter fails on every cloud and the arm can get voxels.
+Seen here: every /camera/* message was stamped 11.63 s behind /clock.
+Fix (once, simulation stopped), in the Script Editor:
+    import omni.usd
+    stage = omni.usd.get_context().get_stage()
+    for prim in stage.Traverse():
+        if str(prim.GetPath()).startswith("/Graph"):
+            attr = prim.GetAttribute("inputs:resetSimulationTimeOnStop")
+            if attr and attr.IsValid():
+                attr.Set(False)
+                print(prim.GetPath(), attr.Get())
+    omni.usd.get_context().save_stage()
+Then Play and relaunch MoveIt. Check that the camera stamp matches /clock:
+    ros2 topic echo /camera/camera_info --once --field header.stamp
+    ros2 topic echo /clock --once

@@ -19,6 +19,8 @@ arm_controller:
       - wrist_3_joint
     command_interfaces: [position]
     state_interfaces: [position, velocity]
+    # MTC Cartesian segments can end with ~1e-4 rad/s from time parametrization
+    allow_nonzero_velocity_at_trajectory_end: true
 
 gripper_controller:
   ros__parameters:
@@ -26,3 +28,4 @@ gripper_controller:
       - robotiq_85_left_knuckle_joint
     command_interfaces: [position]
     state_interfaces: [position, velocity]
+    allow_nonzero_velocity_at_trajectory_end: true

@@ -1,0 +1,15 @@
+# Text query, e.g. "red cube"
+string query
+# true: only detect and return the pose, don't touch MoveIt's planning scene
+bool dry_run
+---
+bool success
+string message
+# Planning-scene id of the object, e.g. "red_cube"
+string object_id
+# Box centre and yaw in the target frame (world)
+geometry_msgs/PoseStamped pose
+# Box extents along its own x, y, z axes (m)
+geometry_msgs/Vector3 size
+# Detection box in the RGB image: x_min, y_min, x_max, y_max (pixels)
+int32[4] bbox
