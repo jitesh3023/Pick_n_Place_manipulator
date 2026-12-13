@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Text instruction -> Module 6 detections -> MoveIt Task Constructor pick and place.
+
+Service: /pick_place (ur5e_robotiq_pick_place/srv/PickPlace)
+    ros2 service call /pick_place ur5e_robotiq_pick_place/srv/PickPlace \
+        "{instruction: 'pick the red cube and place it on the green pad'}"
+
+Two ROS client libraries live in this process: rclpy for the service and the
+/detect_object + /get_planning_scene calls, and MTC's own rclcpp binding for planning.
+"""
+import copy
+import math
+import re
+import sys
+import threading
+
+import rclcpp
+import rclpy
+from geometry_msgs.msg import PoseStamped, Vector3Stamped
+from moveit.task_constructor import core, stages
+from moveit_msgs.msg import MoveItErrorCodes, PlanningSceneComponents
+from moveit_task_constructor_msgs.action import ExecuteTaskSolution
+from moveit_msgs.srv import GetPlanningScene
+from rclpy.action import ActionClient
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+
+from ur5e_robotiq_pick_place.srv import PickPlace
+from ur5e_robotiq_perception.srv import DetectObject
+
+INSTRUCTION = re.compile(
+    r"^(?:please\s+)?pick(?:\s+up)?\s+(?:the\s+|a\s+)?(?P<obj>.+?)\s+(?:and\s+)?"
+    r"(?:then\s+)?(?:place|put|drop|move)\s+(?:it\s+)?"
+    r"(?:on\s+top\s+of|onto|on|into|in|at|to|next\s+to)\s+(?:the\s+|a\s+)?(?P<target>.+?)\s*\.?$")
+NUMBER = r"[-+]?\d*\.?\d+"
+XY = re.compile(rf"^\(?\s*({NUMBER})\s*[, ]\s*({NUMBER})\s*\)?$")
+OCTOMAP = "<octomap>"
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+class PickPlaceNode(Node):
+    def __init__(self, mtc_node):
+        super().__init__("pick_place")
+        p = self.declare_parameter
+        self.arm = p("arm_group", "ur_manipulator").value
+        self.eef = p("eef", "robotiq_gripper").value
+        self.hand_frame = p("hand_frame", "grasp_tcp").value
+        self.grasp_depth = p("grasp_depth", 0.01).value
+        self.fingertip_clearance = p("fingertip_clearance", 0.018).value
+        self.approach = (p("approach_min", 0.05).value, p("approach_max", 0.12).value)
+        self.lift = (p("lift_min", 0.05).value, p("lift_max", 0.15).value)
+        self.place_clearance = p("place_clearance", 0.005).value
+        self.velocity_scaling = p("velocity_scaling", 0.2).value
+        self.acceleration_scaling = p("acceleration_scaling", 0.2).value
+        self.use_detection = p("use_detection", True).value
+        self.support_z = p("support_z", 0.0).value
+        urdf = p("robot_description", "").value
+        # every gripper link may touch the object and the Octomap during the task
+        self.hand_links = sorted(set(re.findall(r'<link\s+name="(robotiq_85_[^"]+)"', urdf)))
+        if not self.hand_links:
+            raise RuntimeError("no robotiq_85_* links found in robot_description")
+
+        self.mtc_node = mtc_node
+        self.task = None  # keep the last task alive so RViz can still show it
+
+        io = ReentrantCallbackGroup()
+        self.detect_client = self.create_client(DetectObject, "/detect_object", callback_group=io)
+        self.scene_client = self.create_client(GetPlanningScene, "/get_planning_scene", callback_group=io)
+        self.execute_client = ActionClient(self, ExecuteTaskSolution, "/execute_task_solution", callback_group=io)
+        self.create_service(PickPlace, "/pick_place", self._on_request,
+                            callback_group=MutuallyExclusiveCallbackGroup())
+        self.get_logger().info("Ready: /pick_place")
+
+    # ---------- ROS helpers ----------
+    def _call(self, client, request, timeout):
+        if not client.wait_for_service(timeout_sec=3.0):
+            return None, f"{client.srv_name} is not available"
+        done = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(timeout):
+            return None, f"{client.srv_name} timed out"
+        return future.result(), ""
+
+    def _scene_objects(self):
+        req = GetPlanningScene.Request()
+        req.components.components = (PlanningSceneComponents.WORLD_OBJECT_NAMES
+                                     | PlanningSceneComponents.WORLD_OBJECT_GEOMETRY)
+        res, err = self._call(self.scene_client, req, 5.0)
+        if res is None:
+            return None, err
+        return {o.id: o for o in res.scene.world.collision_objects}, ""
+
+    def _locate(self, query):
+        """Return (object_id, PoseStamped centre, (sx, sy, sz)) for a text query."""
+        if self.use_detection:
+            res, err = self._call(self.detect_client, DetectObject.Request(query=query), 60.0)
+            if res is None:
+                return None, err
+            if not res.success:
+                return None, res.message
+            self.get_logger().info(res.message)
+            return (res.object_id, res.pose, (res.size.x, res.size.y, res.size.z)), ""
+        objects, err = self._scene_objects()
+        if objects is None:
+            return None, err
+        obj = objects.get(slug(query))
+        if obj is None or not obj.primitives:
+            return None, f"no object '{slug(query)}' in the planning scene (known: {sorted(objects)})"
+        pose = PoseStamped()
+        pose.header.frame_id = obj.header.frame_id
+        pose.pose = obj.pose
+        return (obj.id, pose, tuple(obj.primitives[0].dimensions[:3])), ""
+
+    # ---------- service ----------
+    def _on_request(self, req, res):
+        text = req.instruction.strip().lower()
+        match = INSTRUCTION.match(text)
+        if not match:
+            res.message = ("could not parse the instruction; use e.g. 'pick the red cube and place it on "
+                           "the green pad' or 'pick the red cube and put it at 0.5 0.3'")
+            return res
+        obj_query, target_text = match["obj"], match["target"]
+        self.get_logger().info(f"pick '{obj_query}' -> place on '{target_text}'")
+
+        found, err = self._locate(obj_query)
+        if not found:
+            res.message = f"object '{obj_query}': {err}"
+            return res
+        obj_id, obj_pose, obj_size = found
+
+        xy = XY.match(target_text)
+        if xy:
+            surface_z = self.support_z
+            place_x, place_y = float(xy[1]), float(xy[2])
+            target_desc = f"({place_x:.2f}, {place_y:.2f})"
+        else:
+            target, err = self._locate(target_text)
+            if not target:
+                res.message = f"target '{target_text}': {err}"
+                return res
+            _, target_pose, target_size = target
+            surface_z = target_pose.pose.position.z + target_size[2] / 2.0
+            place_x, place_y = target_pose.pose.position.x, target_pose.pose.position.y
+            target_desc = f"'{target_text}' at ({place_x:.2f}, {place_y:.2f}), top z={surface_z:.3f}"
+
+        place_pose = copy.deepcopy(obj_pose)
+        place_pose.pose.position.x = place_x
+        place_pose.pose.position.y = place_y
+        place_pose.pose.position.z = surface_z + obj_size[2] / 2.0 + self.place_clearance
+
+        try:
+            ok, msg = self._run_task(obj_id, obj_size[2], place_pose, plan_only=req.plan_only)
+        except Exception as e:  # noqa: BLE001 - never leave the service caller hanging
+            self.get_logger().error(f"task failed: {e!r}")
+            ok, msg = False, f"error: {e}"
+        res.success = ok
+        res.message = f"{obj_id} -> {target_desc}: {msg}"
+        self.get_logger().info(res.message)
+        return res
+
+    # ---------- MTC ----------
+    def _run_task(self, obj_id, obj_height, place_pose, plan_only):
+        # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
+        # so every motion uses our velocity scaling.
+        INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
+        task = core.Task()
+        task.name = f"pick {obj_id}"
+        task.loadRobotModel(self.mtc_node)
+
+        pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
+        pipeline.max_velocity_scaling_factor = self.velocity_scaling
+        pipeline.max_acceleration_scaling_factor = self.acceleration_scaling
+        joint_planner = core.JointInterpolationPlanner()
+        joint_planner.max_velocity_scaling_factor = self.velocity_scaling
+        joint_planner.max_acceleration_scaling_factor = self.acceleration_scaling
+        cartesian = core.CartesianPath()
+        cartesian.max_velocity_scaling_factor = self.velocity_scaling
+        cartesian.max_acceleration_scaling_factor = self.acceleration_scaling
+        cartesian.step_size = 0.01
+
+        hand_frame = PoseStamped()
+        hand_frame.header.frame_id = self.hand_frame
+        # TCP used for grasping: pad centre (towards the flange), flipped so the
+        # generated grasp frame's z (object up) points back along the gripper
+        # grasp_tcp is at the fingertip ends. Put it grasp_depth below the object centre so
+        # the pads cover the middle, but keep the closed fingertips (which reach ~1.3 cm past
+        # grasp_tcp) fingertip_clearance above the object's bottom, i.e. off the floor/support.
+        tcp_below_centre = min(self.grasp_depth, obj_height / 2.0 - self.fingertip_clearance)
+        grasp_frame = copy.deepcopy(hand_frame)
+        grasp_frame.pose.position.z = -tcp_below_centre
+        # 180° about x (ROS 2 messages default to w=1, which would make this a 90° turn)
+        grasp_frame.pose.orientation.x = 1.0
+        grasp_frame.pose.orientation.w = 0.0
+
+        def world_dir(z):
+            v = Vector3Stamped()
+            v.header.frame_id = "world"
+            v.vector.z = z
+            return v
+
+        def move_relative(name, z, dist):
+            stage = stages.MoveRelative(name, cartesian)
+            stage.group = self.arm
+            stage.ik_frame = hand_frame
+            stage.min_distance, stage.max_distance = dist
+            stage.setDirection(world_dir(z))
+            return stage
+
+        def gripper(name, goal):
+            stage = stages.MoveTo(name, joint_planner)
+            stage.group = "gripper"
+            stage.setGoal(goal)
+            return stage
+
+        def connect(name):
+            # The gripper is planned here too: on real/sim hardware it is never exactly at its
+            # named pose (e.g. 0.001 rad), and Connect requires every joint it does *not* plan
+            # to match within 1e-4 between the two sides.
+            stage = stages.Connect(name, [(self.arm, pipeline), ("gripper", joint_planner)])
+            # (default merge_mode WAYPOINTS; setting SEQUENTIAL from Python breaks init in MTC 0.1.8)
+            return stage
+
+        current = stages.CurrentState("current")
+        task.add(current)
+
+        # The camera also sees the object, the target and the floor as Octomap voxels.
+        # Only the hand and the object may touch them; the arm links keep avoiding them.
+        allow = stages.ModifyPlanningScene("allow hand/object vs octomap")
+        allow.allowCollisions(OCTOMAP, self.hand_links + [obj_id], True)
+        task.add(allow)
+
+        # MTC takes ownership on add(), after which the Python handle is unusable,
+        # so generators get their monitored stage before that stage is added.
+        open_hand = gripper("open hand", "open")
+        grasps = stages.GenerateGraspPose("generate grasp pose")
+        grasps.setMonitoredStage(open_hand)
+        attach = stages.ModifyPlanningScene("attach object")
+        attach.attachObject(obj_id, self.hand_frame)
+        place_gen = stages.GeneratePlacePose("generate place pose")
+        place_gen.setMonitoredStage(attach)
+        task.add(open_hand)
+
+        task.add(connect("move to pick"))
+
+        pick = core.SerialContainer("pick object")
+        pick.add(move_relative("approach", -1.0, self.approach))
+
+        grasps.eef = self.eef
+        grasps.object = obj_id
+        grasps.angle_delta = math.pi / 2
+        grasps.pregrasp = "open"
+        grasps.grasp = "close"
+        grasp_ik = stages.ComputeIK("grasp pose IK", grasps)
+        grasp_ik.eef = self.eef
+        grasp_ik.group = self.arm
+        grasp_ik.ik_frame = grasp_frame
+        grasp_ik.max_ik_solutions = 8
+        grasp_ik.min_solution_distance = 1.0
+        grasp_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
+        pick.add(grasp_ik)
+
+        allow_hand = stages.ModifyPlanningScene("allow hand vs object")
+        allow_hand.allowCollisions(obj_id, self.hand_links, True)
+        pick.add(allow_hand)
+        pick.add(gripper("close hand", "close"))
+        pick.add(attach)
+        pick.add(move_relative("lift", 1.0, self.lift))
+        task.add(pick)
+
+        task.add(connect("move to place"))
+
+        place = core.SerialContainer("place object")
+        place_gen.object = obj_id
+        place_gen.pose = place_pose
+        place_ik = stages.ComputeIK("place pose IK", place_gen)
+        place_ik.eef = self.eef
+        place_ik.group = self.arm
+        # GeneratePlacePose yields the object's target pose, so solve IK for the attached object
+        object_frame = PoseStamped()
+        object_frame.header.frame_id = obj_id
+        place_ik.ik_frame = object_frame
+        place_ik.max_ik_solutions = 2
+        place_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
+        place.add(place_ik)
+        place.add(gripper("release", "open"))
+        forbid = stages.ModifyPlanningScene("forbid hand vs object")
+        forbid.allowCollisions(obj_id, self.hand_links, False)
+        place.add(forbid)
+        detach = stages.ModifyPlanningScene("detach object")
+        detach.detachObject(obj_id, self.hand_frame)
+        place.add(detach)
+        place.add(move_relative("retreat", 1.0, self.lift))
+        task.add(place)
+
+        home = stages.MoveTo("return home", pipeline)
+        home.group = self.arm
+        home.setGoal("home")
+        task.add(home)
+
+        self.task = task  # keeps the planners alive and the solution visible in RViz
+        try:
+            planned = task.plan(max_solutions=5)  # MoveItErrorCode is falsy on failure
+        except Exception as e:  # noqa: BLE001 - MTC raises InitStageError with useful text
+            return False, f"task setup failed: {e}"
+        if not planned:
+            return False, "planning failed (see the Motion Planning Tasks panel in RViz for the failing stage)"
+        solution = task.solutions[0]
+        task.publish(solution)
+        if plan_only:
+            return True, f"planned ({len(task.solutions)} solutions), not executed"
+        return self._execute(solution.toMsg())
+
+    def _execute(self, solution_msg):
+        # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact
+        # multiple of its 0.1 s sample time (e.g. the gripper's 7.5 s close). The joint trajectory
+        # controller rejects any trajectory whose times are not strictly increasing, so drop those.
+        for sub in solution_msg.sub_trajectory:
+            points, last = [], -1.0
+            for point in sub.trajectory.joint_trajectory.points:
+                t = point.time_from_start.sec + point.time_from_start.nanosec * 1e-9
+                if t > last:
+                    points.append(point)
+                    last = t
+            sub.trajectory.joint_trajectory.points = points
+
+        if not self.execute_client.wait_for_server(timeout_sec=5.0):
+            return False, "/execute_task_solution is not available (restart MoveIt after this module)"
+        done = threading.Event()
+        outcome = {}
+
+        def on_result(future):
+            outcome["code"] = future.result().result.error_code.val
+            done.set()
+
+        def on_goal(future):
+            handle = future.result()
+            if not handle.accepted:
+                outcome["code"] = None
+                done.set()
+                return
+            handle.get_result_async().add_done_callback(on_result)
+
+        goal = ExecuteTaskSolution.Goal(solution=solution_msg)
+        self.execute_client.send_goal_async(goal).add_done_callback(on_goal)
+        if not done.wait(600.0):
+            return False, "execution timed out"
+        code = outcome.get("code")
+        if code is None:
+            return False, "move_group rejected the solution"
+        if code != MoveItErrorCodes.SUCCESS:
+            return False, f"execution failed with MoveIt error code {code}"
+        return True, "picked and placed"
+
+
+def main():
+    rclcpp.init(sys.argv)
+    mtc_node = rclcpp.Node("pick_place_mtc")
+    rclpy.init(args=sys.argv)
+    node = PickPlaceNode(mtc_node)
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+        rclcpp.shutdown()
+
+
+if __name__ == "__main__":
+    main()

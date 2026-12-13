@@ -1,0 +1,12 @@
+object_detector:
+  ros__parameters:
+    model_id: florence-community/Florence-2-base   # or florence-community/Florence-2-large (slower, better grounding)
+    num_threads: 8
+    rgb_topic: /camera/rgb
+    depth_topic: /camera/depth
+    camera_info_topic: /camera/camera_info
+    target_frame: world
+    support_z: 0.0          # height of the surface objects rest on (Isaac ground plane)
+    min_height: 0.01        # points lower than support_z + this are treated as the surface
+    min_points: 50
+    min_colour_fraction: 0.2  # share of box pixels that must match a colour word in the query

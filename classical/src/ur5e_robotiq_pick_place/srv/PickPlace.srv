@@ -1,0 +1,8 @@
+# e.g. "pick the red cube and place it on the green pad"
+#      "pick up the red cube and put it at 0.5 0.3"
+string instruction
+# true: plan and show the solution in RViz, don't move the robot
+bool plan_only
+---
+bool success
+string message
