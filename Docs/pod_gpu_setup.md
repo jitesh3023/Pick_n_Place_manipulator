@@ -148,9 +148,14 @@ print("=== STEP 2 OK: 60 frames rendered ===", flush=True)
 app.close()
 SCRIPT
 ```
-Step 4:
 
-Create the script
+## Step 4: Run the Headless Isaac Sim Scene with ROS 2 Bridge
+
+### 4a. Create the Scene Runner Script
+
+Create the `cloud` directory and write `run_scene.py` to load your USD scene headless, enable the ROS 2 bridge, and start playback:
+
+```bash
 mkdir -p /workspace/Projects/Pick_n_Place_manipulator/cloud
 cat > /workspace/Projects/Pick_n_Place_manipulator/cloud/run_scene.py <<'SCRIPT'
 """Load an Isaac Sim scene headless on the pod, enable the ROS 2 bridge and press Play."""
@@ -201,16 +206,22 @@ except KeyboardInterrupt:
 timeline.stop()
 app.close()
 SCRIPT
+```
 
+### 4b. Configure the Environment and Launch the Scene
 
+Activate your environment, link the internal Isaac Sim ROS 2 Jazzy libraries, and run the script while filtering key log output:
+
+```bash
 source /workspace/setup/env.sh
 source /workspace/envs/isaacsim/bin/activate
 export ROS_DISTRO=jazzy RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$(find $VIRTUAL_ENV -type d -path "*ros2*/jazzy/lib" | head -1)
-echo "ROS libs: $LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH=\$LD_LIBRARY_PATH:(find VIRTUAL_ENV -type d -path "*ros2*/jazzy/lib" | head -1)
+echo "ROS libs: \$LD_LIBRARY_PATH"
 
 cd /workspace/Projects/Pick_n_Place_manipulator
 python cloud/run_scene.py 2>&1 | tee /tmp/scene.log | grep -E "===|sim time|Error|ROS2|rclpy"
+```
 
 
 ## Step 5: View the Cloud Simulation on the Laptop (Foxglove)
@@ -250,43 +261,49 @@ ros2 topic hz /isaac_joint_states  # ~90 Hz
 
 Stop with `Ctrl+C` in the `sim` tmux window.
 
+## Checklist for Each New Pod
 
-Checklist for each new pod
-When you create the pod in RunPod
+### 1. When Creating the Pod in RunPod
 
-Attach the same network volume, mounted at /workspace. The pod must be in the volume's datacenter.
-Use the same type of template (Ubuntu 24.04, NVIDIA_DRIVER_CAPABILITIES=all).
-In the pod's terminal
+* Attach the same network volume, mounted at `/workspace` (the pod must be in the volume's datacenter).
+* Use the same template configuration (**Ubuntu 24.04**, `NVIDIA_DRIVER_CAPABILITIES=all`).
 
-bash /workspace/setup/install_ros.sh          # about 3–5 min, ends with "=== Isaac system libs ready ==="
-source /opt/ros/jazzy/setup.bash && ros2 pkg list | grep foxglove     # → foxglove_bridge
+---
+
+### 2. In the Pod's Terminal
+
+#### Install System & ROS 2 Dependencies
+```bash
+bash /workspace/setup/install_ros.sh          # ~3–5 min; ends with "=== Isaac system libs ready ==="
+source /opt/ros/jazzy/setup.bash && ros2 pkg list | grep foxglove     # Expected: foxglove_bridge
 nvidia-smi --query-gpu=name,driver_version --format=csv
-bash
+```
 
-Check the driver version. 595.112.13 is known to work. If the GPU or driver is different, run the quick test first:
+> **Driver Check:** Version `595.112.13` is known to work. If the GPU or driver version differs, run the quick verification test first:
+> ```bash
+> source /workspace/setup/env.sh && source /workspace/envs/isaacsim/bin/activate
+> python /workspace/setup/test_isaac.py 2>&1 | grep "==="     # Expected: both STEP OK lines
+> ```
 
-source /workspace/setup/env.sh && source /workspace/envs/isaacsim/bin/activate
-python /workspace/setup/test_isaac.py 2>&1 | grep "==="     # both STEP OK lines
-bash
-
-Start the simulation
-
+#### Start the Simulation
+```bash
 tmux new -s sim
 cd /workspace/Projects/Pick_n_Place_manipulator
 bash cloud/start_cloud.sh
-bash
+```
+*Wait about 90 seconds until `=== PLAYING ===` appears.*
 
-Wait about 90 s for === PLAYING ===.
+---
 
-On your laptop
+### 3. On Your Laptop
 
-In RunPod, open the pod's Connect tab and copy the new IP and port. They change with every pod.
-Start the tunnel:
-
-ssh -N -L 8765:localhost:8765 root@<NEW_IP> -p <NEW_PORT> -i ~/.ssh/id_ed25519
-bash
-
-If SSH complains about REMOTE HOST IDENTIFICATION HAS CHANGED, remove the old entry: ssh-keygen -R "[<NEW_IP>]:<NEW_PORT>".
-
-In Foxglove, open ws://localhost:8765 and choose your saved layout.
-
+1. In RunPod, open the pod's **Connect** tab and copy the new IP address and port (these change with every pod).
+2. Start the SSH tunnel in a terminal:
+   ```bash
+   ssh -N -L 8765:localhost:8765 root@<NEW_IP> -p <NEW_PORT> -i ~/.ssh/id_ed25519
+   ```
+   > **Note:** If SSH warns about `REMOTE HOST IDENTIFICATION HAS CHANGED`, clear the old host key with:
+   > ```bash
+   > ssh-keygen -R "[<NEW_IP>]:<NEW_PORT>"
+   > ```
+3. Open **Foxglove Studio**, connect to `ws://localhost:8765`, and select your saved layout.

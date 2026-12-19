@@ -56,6 +56,7 @@ class PickPlaceNode(Node):
         self.place_clearance = p("place_clearance", 0.005).value
         self.velocity_scaling = p("velocity_scaling", 0.2).value
         self.acceleration_scaling = p("acceleration_scaling", 0.2).value
+        self.planning_timeout = p("planning_timeout", 90.0).value
         self.use_detection = p("use_detection", True).value
         self.support_z = p("support_z", 0.0).value
         urdf = p("robot_description", "").value
@@ -170,6 +171,7 @@ class PickPlaceNode(Node):
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
         task = core.Task()
         task.name = f"pick {obj_id}"
+        task.properties["timeout"] = self.planning_timeout
         task.loadRobotModel(self.mtc_node)
 
         pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
@@ -304,15 +306,16 @@ class PickPlaceNode(Node):
 
         self.task = task  # keeps the planners alive and the solution visible in RViz
         try:
-            planned = task.plan(max_solutions=5)  # MoveItErrorCode is falsy on failure
+            planned = task.plan(max_solutions=1)  # Stop at the first complete validated solution.
         except Exception as e:  # noqa: BLE001 - MTC raises InitStageError with useful text
             return False, f"task setup failed: {e}"
-        if not planned:
-            return False, "planning failed (see the Motion Planning Tasks panel in RViz for the failing stage)"
+        if not planned or not task.solutions:
+            return False, (f"no complete plan returned (planning budget {self.planning_timeout:g}s). "
+                           "No movement requested. Check /tmp/pick-task.log for rejected paths.")
         solution = task.solutions[0]
         task.publish(solution)
         if plan_only:
-            return True, f"planned ({len(task.solutions)} solutions), not executed"
+            return True, f"planned, not executed"
         return self._execute(solution.toMsg())
 
     def _execute(self, solution_msg):

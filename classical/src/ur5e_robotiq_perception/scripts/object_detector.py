@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Text query -> Florence-2 box in the RGB image -> 3D box from depth -> MoveIt collision object.
+"""Text query -> VLM box in the RGB image -> 3D box from depth -> MoveIt collision object.
 
 Service: /detect_object (ur5e_robotiq_perception/srv/DetectObject)
     ros2 service call /detect_object ur5e_robotiq_perception/srv/DetectObject "{query: 'red cube'}"
@@ -23,7 +23,7 @@ from moveit_msgs.msg import CollisionObject, PlanningScene
 from moveit_msgs.srv import ApplyPlanningScene
 from PIL import Image as PILImage
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
@@ -76,11 +76,19 @@ class ObjectDetector(Node):
         self.min_points = p("min_points", 50).value
         self.min_colour_fraction = p("min_colour_fraction", 0.2).value
 
-        self.get_logger().info(f"Loading {self.model_id} on CPU ...")
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.get_logger().info(f"Loading {self.model_id} on {self.device} ...")
         t = time.time()
         self.processor = AutoProcessor.from_pretrained(self.model_id)
-        self.model = Florence2ForConditionalGeneration.from_pretrained(
-            self.model_id, torch_dtype=torch.float32).eval()
+        self.dino = self.model_id.startswith("IDEA-Research/grounding-dino-")
+        if self.dino:
+            from transformers import AutoModelForZeroShotObjectDetection
+            torch.set_float32_matmul_precision("high")
+            self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
+                self.model_id).to(self.device).eval()
+        else:
+            self.model = Florence2ForConditionalGeneration.from_pretrained(
+                self.model_id, torch_dtype=torch.float32).to(self.device).eval()
         self.get_logger().info(f"Model loaded in {time.time() - t:.1f} s")
 
         self.bridge = CvBridge()
@@ -88,8 +96,8 @@ class ObjectDetector(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        # Subscriptions and the planning-scene client must keep running while the
-        # service callback blocks on inference, hence separate callback groups.
+        # Inference uses one snapshot. Yield to the executor for the MoveIt reply
+        # so high-rate camera callbacks do not compete with inference for the GIL.
         io_group = ReentrantCallbackGroup()
         self.create_subscription(Image, rgb_topic, self._on_rgb, 1, callback_group=io_group)
         self.create_subscription(Image, depth_topic, self._on_depth, 1, callback_group=io_group)
@@ -112,7 +120,19 @@ class ObjectDetector(Node):
 
     def _ground(self, rgb, query):
         image = PILImage.fromarray(rgb)
-        inputs = self.processor(text=TASK + query, images=image, return_tensors="pt")
+        if self.dino:
+            inputs = self.processor(images=image, text=query.rstrip(".") + ".",
+                                    size={"shortest_edge": 480, "longest_edge": 640},
+                                    return_tensors="pt").to(self.device)
+            with torch.inference_mode():
+                output = self.model(**inputs)
+                scores = output.logits[0].sigmoid().amax(-1)
+                idx = scores.argsort(descending=True)[:10]
+                boxes = output.pred_boxes[0, idx[scores[idx] >= 0.30]]
+                center, half = boxes[:, :2], boxes[:, 2:] / 2
+                corners = torch.cat((center - half, center + half), dim=1)
+                return (corners * corners.new_tensor(image.size * 2)).round().long().tolist()
+        inputs = self.processor(text=TASK + query, images=image, return_tensors="pt").to(self.device)
         with torch.inference_mode():
             ids = self.model.generate(input_ids=inputs["input_ids"], pixel_values=inputs["pixel_values"],
                                       max_new_tokens=128, num_beams=1, do_sample=False)
@@ -120,7 +140,7 @@ class ObjectDetector(Node):
         result = self.processor.post_process_generation(text, task=TASK, image_size=image.size)[TASK]
         return [[int(round(v)) for v in b] for b in result["bboxes"]]
 
-    def _on_detect(self, req, res):
+    async def _on_detect(self, req, res):
         query = req.query.strip().lower()
         if not query:
             res.message = "empty query"
@@ -138,34 +158,39 @@ class ObjectDetector(Node):
             return res
 
         t = time.time()
-        boxes = self._ground(rgb, query)
-        self.get_logger().info(f"'{query}': {len(boxes)} box(es) in {time.time() - t:.1f} s: {boxes}")
-        if not boxes:
-            res.message = f"Florence-2 found nothing for '{query}'"
+        try:
+            boxes = self._ground(rgb, query)
+        except (ValueError, RuntimeError) as e:
+            res.message = f"{self.model_id} inference failed: {e}"
             return res
-        x0, y0, x1, y1 = boxes[0]
+        self.get_logger().info(f"'{query}': {len(boxes)} box(es) in {time.time() - t:.3f} s: {boxes}")
+        if not boxes:
+            res.message = f"{self.model_id} found nothing for '{query}'"
+            return res
+        # A higher scoring box can include a differently coloured support.
+        # Test candidates in score order without weakening the colour threshold.
         h, w = depth.shape
-        x0, x1 = max(0, min(x0, x1)), min(w, max(x0, x1))
-        y0, y1 = max(0, min(y0, y1)), min(h, max(y0, y1))
-        res.bbox = [x0, y0, x1, y1]
-
-        # Florence-2 always grounds the phrase somewhere, so check colour words ourselves.
-        # The colour mask also selects the object's own pixels for the 3D step.
-        mask = np.zeros((h, w), bool)
-        mask[y0:y1, x0:x1] = True
         colour_words = [c for c in re.findall(r"[a-z]+", query) if c in COLOURS]
+        colour_mask = np.ones((h, w), bool)
         if colour_words:
             hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-            colour_mask = np.zeros((h, w), bool)
+            colour_mask.fill(False)
             for lo, hi in COLOURS[colour_words[0]]:
                 colour_mask |= cv2.inRange(hsv, np.array(lo), np.array(hi)) > 0
-            fraction = colour_mask[mask].mean() if mask.any() else 0.0
-            if fraction < self.min_colour_fraction:
-                self._publish_debug(rgb, res.bbox, query, ok=False)
-                res.message = (f"no {colour_words[0]} object found for '{query}' "
-                               f"(Florence-2 box {res.bbox} is {fraction:.0%} {colour_words[0]})")
-                return res
-            mask &= colour_mask
+        for x0, y0, x1, y1 in boxes:
+            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            region = colour_mask[y0:y1, x0:x1]
+            if region.mean() >= self.min_colour_fraction:
+                res.bbox = [x0, y0, x1, y1]
+                mask = np.zeros((h, w), bool)
+                mask[y0:y1, x0:x1] = region
+                break
+        else:
+            self._publish_debug(rgb, boxes[0], query, ok=False)
+            res.message = f"No valid box for '{query}' passed colour and bounds checks"
+            return res
 
         points, err = self._points_in_target(depth, mask, info, depth_msg.header.frame_id)
         if err:
@@ -192,7 +217,7 @@ class ObjectDetector(Node):
         if req.dry_run:
             res.success, res.message = True, summary + " (dry run)"
             return res
-        ok, err = self._add_to_scene(res.object_id, res.pose, size)
+        ok, err = await self._add_to_scene(res.object_id, res.pose, size)
         res.success = ok
         res.message = summary + (f", added to planning scene as '{res.object_id}'" if ok else f", but {err}")
         self.get_logger().info(res.message)
@@ -227,7 +252,7 @@ class ObjectDetector(Node):
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         return pose, Vector3(x=float(sx), y=float(sy), z=top - self.support_z)
 
-    def _add_to_scene(self, object_id, pose, size):
+    async def _add_to_scene(self, object_id, pose, size):
         if not self.scene_client.wait_for_service(timeout_sec=2.0):
             return False, "/apply_planning_scene is not available (is move_group running?)"
         obj = CollisionObject()
@@ -241,12 +266,16 @@ class ObjectDetector(Node):
         scene = PlanningScene(is_diff=True)
         scene.world.collision_objects.append(obj)
 
-        done = threading.Event()
         future = self.scene_client.call_async(ApplyPlanningScene.Request(scene=scene))
-        future.add_done_callback(lambda _: done.set())
-        if not done.wait(5.0):
+        timer = threading.Timer(5.0, future.cancel)
+        timer.start()
+        try:
+            result = await future
+        finally:
+            timer.cancel()
+        if result is None:
             return False, "/apply_planning_scene timed out"
-        if not future.result().success:
+        if not result.success:
             return False, "move_group rejected the planning scene update"
         return True, ""
 
@@ -263,7 +292,7 @@ class ObjectDetector(Node):
 def main():
     rclpy.init()
     node = ObjectDetector()
-    executor = MultiThreadedExecutor()
+    executor = SingleThreadedExecutor()
     executor.add_node(node)
     try:
         executor.spin()
