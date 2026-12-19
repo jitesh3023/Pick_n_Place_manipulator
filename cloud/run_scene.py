@@ -1,0 +1,47 @@
+"""Load an Isaac Sim scene headless on the pod, enable the ROS 2 bridge and press Play."""
+import argparse, time
+from pathlib import Path
+from isaacsim import SimulationApp
+
+REPO = Path(__file__).resolve().parents[1]
+DEFAULT_USD = REPO / "classical/isaac/ur5e_robotiq_isaac/ur5e_robotiq_scene.usd"
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--usd", default=str(DEFAULT_USD))
+args, _ = ap.parse_known_args()
+
+app = SimulationApp({"headless": True})
+
+# The ROS 2 bridge must finish starting (app.update) before the stage is opened,
+# otherwise Isaac Sim 6.0 segfaults in omni.graph.core while loading this scene.
+from isaacsim.core.utils.extensions import enable_extension
+enable_extension("isaacsim.ros2.bridge")
+app.update()
+
+import omni.usd, omni.timeline
+from isaacsim.core.utils.stage import is_stage_loading
+
+if not omni.usd.get_context().open_stage(args.usd):
+    raise SystemExit(f"could not open {args.usd}")
+app.update()
+while is_stage_loading():
+    app.update()
+for _ in range(30):
+    app.update()
+print(f"=== SCENE LOADED: {args.usd} ===", flush=True)
+
+timeline = omni.timeline.get_timeline_interface()
+timeline.play()
+print("=== PLAYING (Ctrl+C to stop) ===", flush=True)
+
+last = time.time()
+try:
+    while app.is_running():
+        app.update()
+        if time.time() - last > 10:
+            print(f"sim time {timeline.get_current_time():.1f} s", flush=True)
+            last = time.time()
+except KeyboardInterrupt:
+    pass
+timeline.stop()
+app.close()
