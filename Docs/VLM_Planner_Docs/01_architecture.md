@@ -81,15 +81,21 @@ I defined the sequence in `pick_place.py`. The detector gets queries like `red c
         │                   │                   │
   /detect_object        preview.py         /pick_place
         │                   │                   │
- DINO or Florence-2     MoveIt plans       pick_place.py
-        │              a straight path          │
- Depth projection           │                  MTC
-        │               motion.py               │
-  3D object pose        executes it       MoveIt plans and
-        │                   │             runs the stages
-        ▼                   └─────────┬─────────┘
-  Report location                     ↓
-  to the user                   ros2_control
+ DINO or Florence-2          │             pick_place.py
+        ↓                   │                   │
+   Bounding box             │             Get object pose
+        ↓                   │             via /detect_object
+ SAM 2.1 Small + RGB        │             when needed
+        ↓                   │                   ↓
+    Object mask         MoveIt plans            MTC
+        ↓              a straight path          ↓
+  Depth + TF                ↓             MoveIt plans and
+        ↓               motion.py         runs the stages
+  3D object cloud       executes it             │
+        ↓                   └─────────┬─────────┘
+   Fit a 3D box                       ↓
+        ↓                       ros2_control
+  Return object pose                  │
                                       ↓
                                UR5e in Isaac Sim
                                       ↓
@@ -98,7 +104,7 @@ I defined the sequence in `pick_place.py`. The detector gets queries like `red c
                           Context for the next turn
 ```
 
-I can ask Qwen to choose several tools in one response. `planner.py` runs them in order. A standalone detection just reports where the object is. A manipulation skill can also call the detector internally when it needs a pose.
+I can ask Qwen to choose several tools in one response. `planner.py` runs them in order. A standalone detection just reports where the object is. When I ask the arm to pick something up, `pick_place.py` calls the same detection pipeline, including SAM, to locate the object. I can see the mask on `/object_detector/mask` and the segmented points on `/object_detector/object_cloud` after a successful detection.
 
 For a simple directional command, the direct parser in `planner.py` can select `move` without calling Qwen. In preview mode I stop after planning.
 
@@ -120,6 +126,30 @@ When I say **“pick up the red cube and hold it”**, I am telling the robot wh
 ```
 
 `Manipulate` is a label in the diagram. The actual tools are `hold`, `place` and `gripper`. I also route `home` through the same MTC service. If I already have the cube in the gripper and ask for a 5 cm shift, I still use `move` because I want to keep the same grasp.
+
+## Where I added SAM
+
+I used to keep the pixels that matched the colour inside the detection box. I still use colour to check the box when I ask for something like the blue cube. I now pass that box and the RGB frame to [SAM 2.1 Small](https://huggingface.co/facebook/sam2.1-hiera-small).
+
+```text
+Grounding DINO or Florence-2 → bounding box
+                                   ↓
+                       SAM 2.1 + RGB frame
+                                   ↓
+                           Object mask
+                                   ↓
+                Depth + camera calibration + TF
+                                   ↓
+                   Points above the tabletop
+                         /             \
+                Fit a box          Object cloud
+                    ↓                   ↓
+             Current MTC grasp    GraspGenX → Foxglove
+```
+
+I checked the output in the live simulation using dry runs. I got 436 points for the blue cube, 408 for the yellow cylinder and 3,180 for the green pad. The cylinder mask covered 963 pixels. Depth filtering removed the points on the table, including the shadow. I need to check for other objects in the cloud too, especially if the gripper overlaps the target.
+
+I ran [GraspGenX](https://github.com/NVlabs/GraspGenX) with the Robotiq 2F-85 model on the partial cloud. The [preview node](../../VLM_Planner/grasp_preview.py) ranks the poses and publishes up to six gripper outlines on `/grasp_candidates`. The existing MTC planner still generates the grasps I execute. I need to check the transform to `grasp_tcp`, reachability and collisions before connecting the two.
 
 ## What am I actually passing to the model?
 

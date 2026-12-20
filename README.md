@@ -156,7 +156,9 @@ Wait for the result before entering another instruction. Execution detects the o
 | `help` | Show examples |
 | `exit` | Close the prompt and leave the simulator running |
 
-Switch models only while idle. Confirm with `y`. Only the vision window restarts. The selection lasts for this tmux session, including scene resets. A fresh session defaults to Grounding DINO Tiny. The local launch keeps the YAML default. Both detectors return image boxes for the same color checks and depth projection. The prompt grammar stays the same. The depth estimator still assumes a fixed support height, so verify stacked objects before attempting a grasp.
+Switch models only while idle. Confirm with `y`. Only the vision window restarts. The selection lasts for this tmux session, including scene resets. A fresh session defaults to Grounding DINO Tiny. The local launch keeps the YAML default. Both detectors pass their selected box to SAM 2.1 Small before depth projection. The first launch downloads the weights to the shared Hugging Face cache. For the previous colour-mask baseline set `use_sam: false` in `classical/src/ur5e_robotiq_perception/config/perception.yaml` and restart vision. The prompt grammar stays the same. The depth estimator still assumes a fixed support height, so verify stacked objects before attempting a grasp.
+
+I use a Foxglove Image panel for `/object_detector/mask` or `/object_detector/debug_image` and a 3D panel with fixed frame `world` for `/object_detector/object_cloud`. I open the panels before asking “Where is the blue cube?” in the VLM planner. These topics update on successful requests, including dry runs. The mask is in image coordinates and the cloud contains depth points above the support surface in metres. A failed request can leave the previous result on screen.
 
 If a download fails, inspect `/tmp/pick-vision.log`. To recover with the original detector, run `tmux set-environment -t sim PICK_VLM florence-community/Florence-2-base` and start the missing window using step 5.
 

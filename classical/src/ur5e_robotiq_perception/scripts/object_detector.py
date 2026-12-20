@@ -26,7 +26,8 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallb
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.time import Time
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
+from sensor_msgs_py import point_cloud2
 from shape_msgs.msg import SolidPrimitive
 from tf2_ros import Buffer, TransformListener
 from transformers import AutoProcessor, Florence2ForConditionalGeneration
@@ -91,6 +92,17 @@ class ObjectDetector(Node):
                 self.model_id, torch_dtype=torch.float32).to(self.device).eval()
         self.get_logger().info(f"Model loaded in {time.time() - t:.1f} s")
 
+        self.use_sam = p("use_sam", False).value
+        if self.use_sam:
+            from transformers import Sam2Model, Sam2Processor
+            checkpoint = "facebook/sam2.1-hiera-small"
+            revision = "ee5bba1d82bb8749febdf90f45e84b687142ba03"
+            self.get_logger().info(f"Loading {checkpoint} on {self.device}")
+            self.sam_processor = Sam2Processor.from_pretrained(checkpoint, revision=revision)
+            self.sam = Sam2Model.from_pretrained(
+                checkpoint, revision=revision, use_kernels=False).to(self.device).eval()
+        self.mask_pub = self.create_publisher(Image, "~/mask", 1)
+        self.cloud_pub = self.create_publisher(PointCloud2, "~/object_cloud", 1)
         self.bridge = CvBridge()
         self.rgb = self.depth = self.info = None
         self.tf_buffer = Buffer()
@@ -139,6 +151,19 @@ class ObjectDetector(Node):
         text = self.processor.batch_decode(ids, skip_special_tokens=False)[0]
         result = self.processor.post_process_generation(text, task=TASK, image_size=image.size)[TASK]
         return [[int(round(v)) for v in b] for b in result["bboxes"]]
+
+    @torch.inference_mode()
+    def _segment(self, rgb, bbox):
+        inputs = self.sam_processor(images=PILImage.fromarray(rgb),
+                                    input_boxes=[[list(map(int, bbox))]], return_tensors="pt")
+        inputs = inputs.to(self.device)
+        output = self.sam(**inputs, multimask_output=False)
+        masks = self.sam_processor.post_process_masks(
+            output.pred_masks.cpu(), inputs["original_sizes"].cpu())
+        mask = masks[0][0, 0].numpy().astype(bool)
+        if mask.shape != rgb.shape[:2]:
+            raise ValueError("SAM mask does not match camera resolution")
+        return mask
 
     async def _on_detect(self, req, res):
         query = req.query.strip().lower()
@@ -192,6 +217,19 @@ class ObjectDetector(Node):
             res.message = f"No valid box for '{query}' passed colour and bounds checks"
             return res
 
+        if self.use_sam:
+            try:
+                segment = self._segment(rgb, res.bbox)
+            except (ValueError, RuntimeError) as exc:
+                res.message = f"SAM failed: {exc}"
+                return res
+            # Reject masks that select the support or an unrelated object.
+            overlap = np.count_nonzero(segment & mask)
+            if overlap < self.min_points or overlap < self.min_colour_fraction * segment.sum():
+                res.message = f"SAM mask for '{query}' failed overlap checks. Scene unchanged."
+                return res
+            mask = segment
+
         points, err = self._points_in_target(depth, mask, info, depth_msg.header.frame_id)
         if err:
             res.message = err
@@ -215,7 +253,12 @@ class ObjectDetector(Node):
         res.pose.pose = pose
         res.size = size
         res.object_id = re.sub(r"[^a-z0-9]+", "_", query).strip("_")
-        self._publish_debug(rgb, res.bbox, query, ok=True)
+        mask_msg = self.bridge.cv2_to_imgmsg(mask.astype(np.uint8) * 255, "mono8")
+        mask_msg.header = rgb_msg.header
+        self.mask_pub.publish(mask_msg)
+        self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(
+            res.pose.header, points.astype(np.float32)))
+        self._publish_debug(rgb, res.bbox, query, ok=True, mask=mask)
 
         summary = (f"'{query}' at ({pose.position.x:.3f}, {pose.position.y:.3f}, {pose.position.z:.3f}) "
                    f"size ({size.x:.3f}, {size.y:.3f}, {size.z:.3f}) m")
@@ -302,8 +345,12 @@ class ObjectDetector(Node):
             return False, "move_group rejected the planning scene update"
         return True, ""
 
-    def _publish_debug(self, rgb, bbox, label, ok):
+    def _publish_debug(self, rgb, bbox, label, ok, mask=None):
         img = rgb.copy()
+        if mask is not None:
+            contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                            cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(img, contours, -1, (0, 255, 255), 1)
         colour = (0, 255, 0) if ok else (255, 0, 0)
         cv2.rectangle(img, (bbox[0], bbox[1]), (bbox[2], bbox[3]), colour, 2)
         cv2.putText(img, label, (bbox[0], max(15, bbox[1] - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)
