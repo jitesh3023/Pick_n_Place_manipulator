@@ -1,6 +1,7 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch.conditions import IfCondition
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -38,6 +39,7 @@ def launch_setup(context):
                          {"trajectory_execution.allowed_start_tolerance_joints.robotiq_85_left_knuckle_joint": 0.8}]
         ),
         Node(package="rviz2",
+             condition=IfCondition(LaunchConfiguration("rviz")),
              executable="rviz2",
              output="log",
              arguments=["-d", os.path.join(moveit_pkg, "config", "moveit.rviz")],
@@ -47,5 +49,6 @@ def launch_setup(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("sim", default_value="mock", choices=["mock", "isaac"]),
+        DeclareLaunchArgument("rviz", default_value="true"),
         OpaqueFunction(function=launch_setup),
     ])
