@@ -71,12 +71,19 @@ def decode(raw):
 
 
 def resolve_request(prompt, raw):
-    """Repair a detection-only response for an unambiguous single pickup."""
+    """Require fresh named locations and repair detection-only pickup responses."""
+    text = " ".join(prompt.lower().split()).rstrip("?.!")
+    # Repeated questions can elicit coordinates copied from history.
+    location = re.fullmatch(r"where is (?:the )?([a-z][a-z0-9 ]{0,39})", text)
+    if location and not re.search(
+        r"\b(?:it|that|this|one|he|she|my|your|arm|robot|gripper|tcp|and|or|now|again|please|was|before)\b",
+        location[1],
+    ):
+        return [{"tool": "detect", "object": location[1]}]
     steps = decode(raw)
     if len(steps) != 1 or steps[0]["tool"] != "detect":
         return steps
     obj = steps[0]["object"].removeprefix("the ").strip()
-    text = " ".join(prompt.lower().split()).rstrip("?.!")
     # Match the complete instruction and the same detected object. A location
     # question, negation or additional instruction must not trigger motion.
     if re.fullmatch(

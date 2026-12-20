@@ -107,6 +107,31 @@ def load():
 
 
 def turn(node, chat, prompt, mode, infer, results):
+    if prompt.lower().split(maxsplit=1)[0] == "graspgenx":
+        execute = mode == "execute"
+        if execute:
+            before = state(node)
+            print("Before", before)
+            if before["moveit_attached"] or not abs(before["knuckle_rad"]) < .02:
+                raise RuntimeError("GraspGenX needs an open, empty gripper.")
+            print("A fresh grasp will be planned for the full pick and place.")
+            if input("Execute this step in Isaac Sim? [y/N] ").strip().lower() != "y":
+                raise ValueError("Cancelled GraspGenX execution.")
+        from conversation import call
+        from ur5e_robotiq_pick_place.srv import PickPlace
+        reply = call(node, PickPlace, "/pick_place",
+                     PickPlace.Request(instruction=prompt, plan_only=not execute), 900)
+        if not reply.success:
+            raise RuntimeError(reply.message)
+        print(reply.message)
+        results.append({mode: reply.message})
+        if execute:
+            after = state(node)
+            print("After", after)
+            if after["moveit_attached"] or not abs(after["knuckle_rad"]) < .02:
+                raise RuntimeError("Release unconfirmed. Inspect the gripper before continuing.")
+            print("Check /camera/rgb to verify the object reached the destination.")
+        return
     text = prompt
     if chat.history and chat.history[-1]["mode"] == mode:
         previous = chat.history[-1]["results"]

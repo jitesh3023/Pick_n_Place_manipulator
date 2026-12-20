@@ -144,12 +144,24 @@ Grounding DINO or Florence-2 → bounding box
                          /             \
                 Fit a box          Object cloud
                     ↓                   ↓
-             Current MTC grasp    GraspGenX → Foxglove
+             Current MTC grasp    GraspGenX
+                                        ↓
+                               TCP transform + IK
+                                        ↓
+                               Collision checks
+                                        ↓
+                               Ranking → Foxglove
+                                        ↓
+                               /grasp_selected_tcp
+                                        ↓
+                               MTC plan → confirmed Isaac Sim execution
 ```
 
 I checked the output in the live simulation using dry runs. I got 436 points for the blue cube, 408 for the yellow cylinder and 3,180 for the green pad. The cylinder mask covered 963 pixels. Depth filtering removed the points on the table, including the shadow. I need to check for other objects in the cloud too, especially if the gripper overlaps the target.
 
-I ran [GraspGenX](https://github.com/NVlabs/GraspGenX) with the Robotiq 2F-85 model on the partial cloud. The [preview node](../../VLM_Planner/grasp_preview.py) ranks the poses and publishes up to six gripper outlines on `/grasp_candidates`. The existing MTC planner still generates the grasps I execute. I need to check the transform to `grasp_tcp`, reachability and collisions before connecting the two.
+I ran [GraspGenX](https://github.com/NVlabs/GraspGenX) with the Robotiq 2F-85 model on the partial cloud. I shift each gripper base pose 150 mm along its local Z axis to get `grasp_tcp`. The [validator](../../VLM_Planner/grasp_validation.py) checks IK and collisions every 5 mm over the last 60 mm of approach. I use the same samples in reverse for an empty-gripper retreat.
+
+I rank the poses that pass by model score, joint travel from the current arm position and minimum clearance. I can see my first choice in blue on `/grasp_selected`. When I prefix a pick and place request with `graspgenx`, I pass up to six ranked TCP poses to MTC through `/grasp_selected_tcp`. I match the world frame and camera timestamp to the object detection. MTC plans through home and uses Alternatives with GeneratePose and ComputeIK to try the candidate poses. It approaches along the local Z axis, then plans closure, lift, transfer, release, retreat and return home. I can preview the learned grasp or confirm a fresh pick and place in Isaac Sim with an open, empty gripper. Without the prefix I use the existing MTC grasp generator. This preview assumes an open, empty gripper and only checks obstacles represented in the scene, plus the tabletop.
 
 ## What am I actually passing to the model?
 

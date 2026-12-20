@@ -7,13 +7,16 @@ from pathlib import Path
 import numpy as np
 import rclpy
 import torch
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, PoseArray
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points_numpy
 from visualization_msgs.msg import Marker, MarkerArray
 
+from grasp_validation import Validator
+
+LAYERS = ("grasp_candidates", "grasp_candidates_valid", "grasp_selected")
 GRIPPER = "robotiq_2f_85"
 
 
@@ -44,15 +47,16 @@ def wireframe(config):
         (0.,0.,0.), (0.,0.,palm), a,b, a,(-half_width,0.,tip), b,(half_width,0.,tip)]]
 
 
-def marker(header, pose, rank, points):
-    m = Marker(header=header, ns="robotiq_candidates", id=rank, type=Marker.LINE_LIST)
+def marker(header, pose, rank, points, layer):
+    m = Marker(header=header, ns=layer, id=rank, type=Marker.LINE_LIST)
     t = pose[:3,3].tolist()
     m.pose.position = Point(x=t[0], y=t[1], z=t[2])
     q = Rotation.from_matrix(pose[:3,:3]).as_quat().tolist()
     m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w = q
-    m.scale.x = .003 if rank == 0 else .0015
-    m.color.r, m.color.g, m.color.b = (0.15,1.,0.25) if rank == 0 else (1.,.72-.10*rank,.06)
-    m.color.a = 1. if rank == 0 else .75
+    layer_index = LAYERS.index(layer)
+    m.scale.x = (.0015, .003, .005)[layer_index]
+    m.color.r, m.color.g, m.color.b = ((1., .55, .06), (.1, 1., .2), (.1, .4, 1.))[layer_index]
+    m.color.a = .65 if layer_index == 0 else 1.
     m.points = points
     m.lifetime.sec = 4
     return m
@@ -72,7 +76,9 @@ class GraspPreview(Node):
         self.lines = wireframe(json.loads((assets / GRIPPER / "config.json").read_text()))
         self.sampler = GraspGenXSampler(cfg, GRIPPER,
                                        assets_dir=str(Path(os.environ["GRASPGENX_ROOT"]) / "assets"))
-        self.pub = self.create_publisher(MarkerArray, "/grasp_candidates", 1)
+        self.selected = self.create_publisher(PoseArray, "/grasp_selected_tcp", 1)
+        self.validator = Validator()
+        self.outputs = {k: self.create_publisher(MarkerArray, "/" + k, 1) for k in LAYERS}
         self.latest = None
         self.create_subscription(PointCloud2, "/object_detector/object_cloud", self.on_cloud, 1)
         self.create_timer(1., self.refresh)
@@ -81,13 +87,15 @@ class GraspPreview(Node):
     def refresh(self):
         if self.latest is not None:
             if time.monotonic() < self.expires:
-                self.pub.publish(self.latest)
+                for layer, markers in self.latest.items():
+                    self.outputs[layer].publish(markers)
             else:
                 self.clear()
 
     def clear(self):
         self.latest = None
-        self.pub.publish(MarkerArray(markers=[Marker(action=Marker.DELETEALL)]))
+        for pub in self.outputs.values():
+            pub.publish(MarkerArray(markers=[Marker(action=Marker.DELETEALL)]))
 
     @torch.inference_mode()
     def on_cloud(self, msg):
@@ -98,19 +106,35 @@ class GraspPreview(Node):
             if msg.header.frame_id != "world" or len(xyz) < 50:
                 raise ValueError("Expected at least 50 finite points in world")
             poses, scores, _, _ = self.predict(
-                xyz, self.sampler, planner="diffusion", num_grasps=64, topk_num_grasps=10)
-            candidates = list(ranked(poses, scores))
+                xyz, self.sampler, planner="diffusion", num_grasps=64, topk_num_grasps=48)
+            candidates = list(ranked(poses, scores, limit=len(scores)))
             if not candidates:
                 raise ValueError("No finite candidates")
-            self.latest = MarkerArray(markers=[
-                marker(msg.header, pose, i, self.lines) for i,(pose,_) in enumerate(candidates)])
+
+            def outlines(layer, items):
+                return MarkerArray(markers=[
+                    marker(msg.header, pose, i, self.lines, layer)
+                    for i, (pose, _) in enumerate(items[:6])])
+
+            self.latest = {LAYERS[0]: outlines(LAYERS[0], candidates)}
             self.expires = time.monotonic() + 60
             self.refresh()
-            self.get_logger().info(
-                f"{len(xyz)} points, {len(scores)} proposals. Display scores "
-                + ", ".join(f"{score:.3f}" for _,score in candidates)
-                + f". Peak allocation {torch.cuda.max_memory_allocated()/2**30:.2f} GiB")
-        except (RuntimeError, ValueError, IndexError) as exc:
+            valid = self.validator.rank(candidates)
+            # Empty array means screening completed without a selection.
+            tcp = PoseArray(header=msg.header)
+            if valid:
+                for pose, _ in valid[:6]:
+                    selected = marker(msg.header, pose, 0, self.lines, LAYERS[2]).pose
+                    position = pose[:3, 3] + .150 * pose[:3, 2]
+                    selected.position.x, selected.position.y, selected.position.z = position.tolist()
+                    tcp.poses.append(selected)
+                self.latest[LAYERS[1]] = outlines(LAYERS[1], valid)
+                self.latest[LAYERS[2]] = outlines(LAYERS[2], valid[:1])
+                self.refresh()
+            self.selected.publish(tcp)
+            self.get_logger().info(f"{len(xyz)} points, {len(scores)} proposals, "
+                                   f"{len(candidates)} distinct, {len(valid)} passed")
+        except (RuntimeError, ValueError, IndexError, KeyError) as exc:
             self.get_logger().error(f"Grasp preview skipped: {exc}")
 
 
@@ -122,5 +146,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     finally:
+        node.validator.close()
         node.destroy_node()
         rclpy.try_shutdown()

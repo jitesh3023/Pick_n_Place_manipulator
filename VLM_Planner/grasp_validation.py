@@ -1,0 +1,145 @@
+"""Read-only grasp screening in an isolated MoveIt scene."""
+from collections import Counter
+from tempfile import NamedTemporaryFile
+
+import numpy as np
+import rclpy
+from ament_index_python.packages import get_package_share_path
+from geometry_msgs.msg import Pose
+from moveit.core.collision_detection import CollisionRequest, CollisionResult
+from moveit.core.planning_scene import PlanningScene
+from moveit.core.robot_model import RobotModel
+from moveit.core.robot_state import RobotState
+from moveit_msgs.msg import CollisionObject, PlanningSceneComponents as Parts
+from moveit_msgs.srv import GetPlanningScene, GetPositionIK
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import QoSProfile, DurabilityPolicy
+from scipy.spatial.transform import Rotation
+from shape_msgs.msg import SolidPrimitive
+from std_msgs.msg import String
+
+GROUP = 'ur_manipulator'
+TCP = 'grasp_tcp'
+
+
+class Validator:
+    def __init__(self):
+        self.node = rclpy.create_node('grasp_checks')
+        self.executor = SingleThreadedExecutor()
+        self.executor.add_node(self.node)
+        self.snapshot = self.node.create_client(GetPlanningScene, '/get_planning_scene')
+        self.ik = self.node.create_client(GetPositionIK, '/compute_ik')
+        self.xml = None
+        self.model = None
+        self.node.create_subscription(String, '/robot_description',
+            lambda msg: setattr(self, 'xml', msg.data),
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+    def close(self):
+        self.executor.shutdown()
+        self.node.destroy_node()
+
+    def call(self, client, request):
+        if not client.wait_for_service(timeout_sec=4.):
+            raise RuntimeError(f'{client.srv_name} unavailable')
+        future = client.call_async(request)
+        self.executor.spin_until_future_complete(future, timeout_sec=3.)
+        if not future.done():
+            future.cancel()
+            raise RuntimeError(f'{client.srv_name} timed out')
+        return future.result()
+
+    def prepare(self):
+        req = GetPlanningScene.Request()
+        req.components.components = (Parts.ROBOT_STATE | Parts.ROBOT_STATE_ATTACHED_OBJECTS |
+                                     Parts.WORLD_OBJECT_GEOMETRY | Parts.OCTOMAP)
+        snapshot = self.call(self.snapshot, req).scene
+        if self.model is None:
+            if not self.xml:
+                self.executor.spin_once(timeout_sec=2.)
+            if not self.xml:
+                raise RuntimeError('Missing robot description')
+            config = get_package_share_path('ur5e_robotiq_moveit_config') / 'config'
+            with NamedTemporaryFile(mode='w', suffix='.urdf') as urdf:
+                urdf.write(self.xml)
+                urdf.flush()
+                self.model = RobotModel(urdf.name, str(config / 'ur5e_robotiq.srdf'))
+        self.scene = PlanningScene(self.model)
+        self.scene.process_planning_scene_world(snapshot.world)
+        table = CollisionObject(id='preview_table')
+        table.header.frame_id = 'world'
+        table.pose.position.x = .44
+        table.pose.position.z = -.0235
+        table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.32, 1.02, .045])]
+        table.primitive_poses = [Pose()]
+        self.scene.apply_collision_object(table)
+        self.state = RobotState(self.model)
+        self.state.set_to_default_values()
+        self.names = self.model.get_joint_model_group(GROUP).active_joint_model_names
+        self.current = self.positions(snapshot.robot_state.joint_state)
+        held = [a.object.id for a in snapshot.robot_state.attached_collision_objects]
+        if held:
+            self.node.get_logger().warn(f'Live attachments {held}. Hypothetical empty gripper preview only.')
+
+    def positions(self, joints):
+        values = dict(zip(joints.name, joints.position))
+        return np.array([values[name] for name in self.names])
+
+    def check(self, pose):
+        req = GetPositionIK.Request()
+        ik = req.ik_request
+        ik.group_name, ik.ik_link_name = GROUP, TCP
+        ik.pose_stamped.header.frame_id = 'world'
+        target = ik.pose_stamped.pose
+        rot = Rotation.from_matrix(pose[:3, :3])
+        q = target.orientation
+        q.x, q.y, q.z, q.w = rot.as_quat().tolist()
+        ik.timeout.nanosec = 50000000
+        # The service only solves IK. Check collisions locally with open fingers.
+        ik.robot_state.is_diff = True
+        ik.robot_state.joint_state.name = self.names
+        seed = self.current
+        clearance, travel = .05, 0.
+        collision = CollisionRequest()
+        collision.distance = True
+        # Base and TCP axes coincide. Approach 60 mm and retrace the same
+        # checked states in reverse for an empty-gripper retreat.
+        for offset in np.linspace(.090, .150, 13):
+            xyz = pose[:3, 3] + offset * pose[:3, 2]
+            target.position.x, target.position.y, target.position.z = xyz.tolist()
+            ik.robot_state.joint_state.position = seed.tolist()
+            result = self.call(self.ik, req)
+            if result.error_code.val != 1:
+                return 'IK'
+            joints = self.positions(result.solution.joint_state)
+            delta = joints - seed
+            if offset > .090 and np.max(np.abs(delta)) > .25:
+                return 'joint jump'
+            travel += np.linalg.norm(delta)
+            seed = joints
+            self.state.set_joint_group_positions(GROUP, joints)
+            self.state.update()
+            actual = self.state.get_global_link_transform(TCP)
+            if (np.linalg.norm(actual[:3, 3] - xyz) > .001 or
+                    (rot.inv() * Rotation.from_matrix(actual[:3, :3])).magnitude() > .01):
+                return 'FK mismatch'
+            res = CollisionResult()
+            self.scene.check_collision(collision, res, self.state)
+            if res.collision:
+                return 'collision'
+            clearance = min(clearance, res.distance)
+        return travel, clearance
+
+    def rank(self, candidates):
+        self.prepare()
+        accepted, rejected = [], Counter()
+        for pose, score in candidates:
+            result = self.check(pose)
+            if isinstance(result, str):
+                rejected[result] += 1
+                continue
+            travel, clearance = result
+            priority = score - .025 * travel + 2 * clearance
+            accepted.append((pose, priority))
+        self.node.get_logger().info(f'{len(accepted)} passed, rejected {dict(rejected)}')
+        return sorted(accepted, key=lambda pair: -pair[1])

@@ -1,11 +1,42 @@
 import json
 import unittest
 from unittest.mock import patch
-from conversation import Conversation, decode
+from conversation import Conversation, decode, resolve_request
 from planner import turn
 
 
 class ToolTests(unittest.TestCase):
+    def test_graspgenx_cancel_and_occupied(self):
+        prompt = "graspgenx pick the blue cube and place it on the table"
+        for held, angle in [([], 0.), (["red_cube"], .45), ([], .7)]:
+            with patch("planner.state", return_value=dict(moveit_attached=held, knuckle_rad=angle)), \
+                    patch("builtins.input", return_value="n") as confirm, patch("conversation.call") as call:
+                with self.assertRaises((RuntimeError, ValueError)):
+                    turn(None, Conversation(), prompt, "execute", None, [])
+                self.assertEqual(confirm.called, angle == 0.)
+                call.assert_not_called()
+
+    def test_graspgenx_request_mode(self):
+        from types import SimpleNamespace
+        service = SimpleNamespace(PickPlace=SimpleNamespace(Request=SimpleNamespace))
+        prompt = "graspgenx pick the blue cube and place it on the green pad"
+        for mode in ("preview", "execute"):
+            with patch.dict("sys.modules", {"ur5e_robotiq_pick_place.srv": service}), \
+                    patch("planner.state", return_value=dict(moveit_attached=[], knuckle_rad=0.)), \
+                    patch("builtins.input", return_value="y") as confirm, \
+                    patch("conversation.call", return_value=SimpleNamespace(success=True, message="ok")) as call:
+                turn(None, Conversation(), prompt, mode, None, [])
+                self.assertEqual(confirm.call_count, int(mode == "execute"))
+                call.assert_called_once()
+                self.assertEqual(call.call_args.args[3].plan_only, mode == "preview")
+
+    def test_repeat_location(self):
+        reply = json.dumps({"tool": "say", "text": "blue cube at (0.310, 0.290, 0.025)"})
+        self.assertEqual(resolve_request("Where is the blue cube?", reply),
+                         [{"tool": "detect", "object": "blue cube"}])
+        for prompt in ("where is it?", "where is the gripper?", "where is the cube now?"):
+            self.assertEqual(resolve_request(prompt, reply), decode(reply))
+
     def test_reject_entire_batch(self):
         bad = [{"tool":"exec"}, {"tool":"gripper","position":"release"},
                {"tool":"home","execute":True},{"tool":"move","direction":"left","mm":True},

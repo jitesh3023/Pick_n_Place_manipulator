@@ -13,10 +13,13 @@ import math
 import re
 import sys
 import threading
+from collections import deque
+from moveit_msgs.msg import CollisionObject
+from shape_msgs.msg import SolidPrimitive
 
 import rclcpp
 import rclpy
-from geometry_msgs.msg import PoseStamped, Vector3Stamped
+from geometry_msgs.msg import PoseArray, PoseStamped, Vector3Stamped
 from moveit.task_constructor import core, stages
 from moveit_msgs.msg import MoveItErrorCodes, PlanningSceneComponents
 from moveit_task_constructor_msgs.action import ExecuteTaskSolution
@@ -74,6 +77,9 @@ class PickPlaceNode(Node):
         self.task = None  # keep the last task alive so RViz can still show it
 
         io = ReentrantCallbackGroup()
+        self.received = threading.Condition()
+        self.selections = deque(maxlen=8)
+        self.create_subscription(PoseArray, "/grasp_selected_tcp", self._selected, 8, callback_group=io)
         self.detect_client = self.create_client(DetectObject, "/detect_object", callback_group=io)
         self.scene_client = self.create_client(GetPlanningScene, "/get_planning_scene", callback_group=io)
         self.execute_client = ActionClient(self, ExecuteTaskSolution, "/execute_task_solution", callback_group=io)
@@ -136,9 +142,107 @@ class PickPlaceNode(Node):
         pose.pose = obj.pose
         return (obj.id, pose, tuple(obj.primitives[0].dimensions[:3])), ""
 
+    def _selected(self, msg):
+        with self.received:
+            self.selections.append(msg)
+            self.received.notify_all()
+
+    def _learned_hand(self, plan_only):
+        req = GetPlanningScene.Request()
+        req.components.components = (PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS |
+                                     PlanningSceneComponents.ROBOT_STATE)
+        snapshot, err = self._call(self.scene_client, req, 5.)
+        if not snapshot:
+            raise RuntimeError(err)
+        state = snapshot.scene.robot_state
+        held = [a.object.id for a in state.attached_collision_objects]
+        if not plan_only:
+            if not self.get_parameter("use_sim_time").value or not self.use_detection:
+                raise RuntimeError("GraspGenX execution requires the Isaac Sim launch configuration.")
+            joints = dict(zip(state.joint_state.name, state.joint_state.position))
+            if held or not abs(joints.get("robotiq_85_left_knuckle_joint", math.inf)) < .02:
+                raise RuntimeError("GraspGenX needs an open, empty gripper.")
+        return held
+
+    def _learned(self, obj, target, plan_only):
+        held = self._learned_hand(plan_only)
+        if obj == target or slug(obj) in held or slug(target) in held:
+            return False, "Choose distinct objects on the table."
+        table = CollisionObject(id="preview_table")
+        table.header.frame_id = "world"
+        table.pose.position.x = .44
+        table.pose.position.z = self.support_z - .0235
+        table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.32, 1.02, .045])]
+        table.primitive_poses = [PoseStamped().pose]
+        boxes = [table]
+        def selection_for(header):
+            with self.received:
+                return self.received.wait_for(
+                    lambda: next((m for m in self.selections if m.header == header), None),
+                    timeout=40.)
+
+        for query in (target, obj):
+            if query == target and target in ("table", "tabletop", "workbench"):
+                (_, place, _), _ = self._support(target)
+                place.pose.position.z += self.place_clearance
+                continue
+            # Only resample a confirmed empty selection, never a motion request.
+            attempts = 3 if query == obj else 1
+            for attempt in range(1, attempts + 1):
+                with self.received:
+                    self.selections.clear()
+                result, err = self._call(self.detect_client, DetectObject.Request(query=query, dry_run=True), 60.)
+                if not result or not result.success:
+                    return False, err if not result else result.message
+                if result.pose.header.frame_id != "world":
+                    return False, "Expected world coordinates."
+                selection = selection_for(result.pose.header)
+                if selection is None:
+                    return False, f"No matching cloud response for {query}. Check the grasps node."
+                if query == target or selection.poses:
+                    break
+                self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
+            else:
+                return False, f"No valid GraspGenX pose for {obj} after {attempts} detections. No motion requested."
+            box = CollisionObject(id=result.object_id, header=result.pose.header, pose=result.pose.pose)
+            size = result.size
+            box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x,size.y,size.z])]
+            box.primitive_poses = [PoseStamped().pose]
+            boxes.append(box)
+            if query == target:
+                place = copy.deepcopy(result.pose)
+                place.pose.position.z += size.z/2 + self.place_clearance
+        place.pose.position.z += size.z/2
+        candidates = []
+        for pose in selection.poses[:6]:
+            tcp = PoseStamped(header=selection.header, pose=pose)
+            q = tcp.pose.orientation
+            if not math.isclose(math.hypot(q.x,q.y,q.z,q.w), 1., abs_tol=1e-5):
+                return False, "No valid GraspGenX selection for this detection."
+            a, b = tcp.pose.position, result.pose.pose.position
+            if not math.dist((a.x,a.y,a.z),(b.x,b.y,b.z)) < .5*math.hypot(size.x,size.y,size.z)+.04:
+                return False, "Selected TCP is outside the detected object region."
+            candidates.append(tcp)
+        label = f"GraspGenX {obj} -> {target}"
+        if held:
+            label += f" (hypothetical empty hand, excluded {held})"
+        self.get_logger().info(label)
+        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held))
+        return ok, f"{label}: {msg}"
+
     # ---------- service ----------
     def _on_request(self, req, res):
         text = req.instruction.strip().lower()
+        if text.startswith("graspgenx "):
+            match = INSTRUCTION.fullmatch(text.removeprefix("graspgenx ").strip())
+            if not match:
+                res.message = "Use graspgenx pick the blue cube and place it on the green pad"
+                return res
+            try:
+                res.success, res.message = self._learned(match["obj"], match["target"], req.plan_only)
+            except Exception as exc:
+                res.message = f"GraspGenX request failed: {exc}"
+            return res
         if text.startswith("skill "):
             try:
                 res.success, res.message = self._skill(text[6:], req.plan_only)
@@ -224,7 +328,7 @@ class PickPlaceNode(Node):
         return False, "Unknown skill"
 
     # ---------- MTC ----------
-    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer"):
+    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -291,6 +395,21 @@ class PickPlaceNode(Node):
             place_gen = stages.GeneratePlacePose("generate place pose")
             place_gen.setMonitoredStage(current)
         task.add(current)
+        if learned:
+            candidates, boxes, held = learned
+            if held and not plan_only:
+                raise ValueError("Cannot execute a hypothetical empty-hand plan.")
+            for name in held:
+                detach = stages.ModifyPlanningScene("preview empty hand")
+                detach.detachObject(name, self.hand_frame)
+                task.add(detach)
+                remove = stages.ModifyPlanningScene("exclude held object in preview")
+                remove.removeObject(name)
+                task.add(remove)
+            scene = stages.ModifyPlanningScene("detected boxes")
+            for box in boxes:
+                scene.addObject(box)
+            task.add(scene)
         if op in ("open", "close"):
             task.add(gripper(op, op))
         if op in ("hold", "transfer", "place"):
@@ -304,8 +423,22 @@ class PickPlaceNode(Node):
             # MTC takes ownership on add(), after which the Python handle is unusable,
             # so generators get their monitored stage before that stage is added.
             open_hand = gripper("open hand", "open")
-            grasps = stages.GenerateGraspPose("generate grasp pose")
-            grasps.setMonitoredStage(open_hand)
+            if learned:
+                grasps = core.Alternatives("GraspGenX candidates")
+                for rank, tcp in enumerate(candidates, 1):
+                    generator = stages.GeneratePose(f"GraspGenX TCP {rank}")
+                    generator.pose = tcp
+                    generator.setMonitoredStage(open_hand)
+                    grasps.add(generator)
+                grasp_frame = hand_frame
+            else:
+                grasps = stages.GenerateGraspPose("generate grasp pose")
+                grasps.eef = self.eef
+                grasps.object = obj_id
+                grasps.angle_delta = math.pi / 2
+                grasps.pregrasp = "open"
+                grasps.grasp = "close"
+                grasps.setMonitoredStage(open_hand)
             attach = stages.ModifyPlanningScene("attach object")
             attach.attachObject(obj_id, self.hand_frame)
             if op == "transfer":
@@ -313,16 +446,24 @@ class PickPlaceNode(Node):
                 place_gen.setMonitoredStage(attach)
             task.add(open_hand)
 
+            if learned:
+                raise_arm = stages.MoveTo("clear tabletop", joint_planner)
+                raise_arm.group = self.arm
+                raise_arm.setGoal({"shoulder_lift_joint": -.35})
+                task.add(raise_arm)
+                ready = stages.MoveTo("prepare from home", pipeline)
+                ready.group = self.arm
+                ready.setGoal("home")
+                task.add(ready)
             task.add(connect("move to pick"))
 
             pick = core.SerialContainer("pick object")
-            pick.add(move_relative("approach", -1.0, self.approach))
-
-            grasps.eef = self.eef
-            grasps.object = obj_id
-            grasps.angle_delta = math.pi / 2
-            grasps.pregrasp = "open"
-            grasps.grasp = "close"
+            approach = move_relative("approach", -1.0, (.06,.06) if learned else self.approach)
+            if learned:
+                direction = world_dir(1.)
+                direction.header.frame_id = self.hand_frame
+                approach.setDirection(direction)
+            pick.add(approach)
             grasp_ik = stages.ComputeIK("grasp pose IK", grasps)
             grasp_ik.eef = self.eef
             grasp_ik.group = self.arm
@@ -399,7 +540,11 @@ class PickPlaceNode(Node):
         task.publish(solution)
         if plan_only:
             return True, f"planned, not executed"
+        if learned:
+            self._learned_hand(False)
         ok, msg = self._execute(solution.toMsg())
+        if learned and ok:
+            return True, "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
 
     def _execute(self, solution_msg):

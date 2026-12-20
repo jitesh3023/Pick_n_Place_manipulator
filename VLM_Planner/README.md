@@ -10,7 +10,7 @@ I use `bash VLM_Planner/plan.sh` from the project root to try Qwen3-VL with the 
 
 I run these commands from the project root. On the current volume I already have the checkpoints and Robotiq assets. On a new volume with the pick environment I run `bash VLM_Planner/setup.sh --grasps` once.
 
-After starting the simulator and vision node I use a separate tmux window. This command skips it if it is already running.
+After starting the simulator, MoveIt and vision node I use a separate tmux window. This command skips it if it is already running.
 
 ```bash
 tmux list-windows -t sim -F '#W' | grep -Fxq grasps || \
@@ -25,6 +25,30 @@ source classical/install/setup.bash
 ros2 service call /detect_object ur5e_robotiq_perception/srv/DetectObject "{query: 'blue cube', dry_run: true}"
 ```
 
-I draw the highest scoring pose in green and the other candidates in orange. Each outline shows the open fingers and approach axis. I check the scores with `tail /tmp/pick-grasps.log`. The markers show the last successful cloud for up to a minute. I request another detection after the scene changes.
+I turn on three MarkerArray topics in Foxglove.
 
-On my first test I got 40 proposals each for the blue cube and yellow cylinder. I displayed six per object after ranking and removing similar poses. The jaw centres were close to the visible top surfaces, so I still need to check grasp depth. Green means highest score only. I haven't checked IK, table clearance or collisions for these poses.
+| Topic | What I see |
+| --- | --- |
+| `/grasp_candidates` | Up to six distinct GraspGenX proposals in orange |
+| `/grasp_candidates_valid` | Up to six poses that passed the MoveIt checks in green |
+| `/grasp_selected` | The top ranked passing pose in blue |
+
+If I only see orange, I check `tail /tmp/pick-grasps.log` for rejected poses or service errors. I request a fresh detection after the scene changes. The markers expire after a minute.
+
+I check the last 6 cm of approach and the same path back with the fingers open. If the arm is holding something, I leave it alone and run the preview with an empty gripper in a separate scene. Blue means I have a candidate to inspect. To check the full trajectory I run this at the preview prompt with the task and grasps nodes running.
+
+```text
+preview> graspgenx pick the blue cube and place it on the table
+```
+
+I can replace `table` with `green pad` for a detected destination. The table uses the configured drop point. I use the `graspgenx` prefix to request a new detection and a complete MTC plan. I give MTC up to six screened poses from the same detection. The blue outline is the first choice. MTC can use another green pose if it finds a complete path. I include a move through home before approaching the object. If no pose passes, I try up to two more fresh object detections. I stop after three empty results. I never retry motion automatically. Ordinary pick commands still use the classical grasp generator.
+
+If MoveIt reports an attachment, I exclude it in the preview scene only. For execution I start with the gripper open and empty. I switch to `execute` and type the command again.
+
+```text
+preview> execute
+execute> graspgenx pick the blue cube and place it on the green pad
+Execute this step in Isaac Sim? [y/N]
+```
+
+I enter `y` to authorize the entire simulated pick and place. This runs a fresh detection and plan, so the pose can change from the preview. I check the lift and final placement on `/camera/rgb` because a completed trajectory alone cannot tell me whether the cube moved.
