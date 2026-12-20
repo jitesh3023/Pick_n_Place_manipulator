@@ -89,7 +89,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 \
 
 Leave the quiet terminal open. If SSH reports a changed host key, verify the new fingerprint using the pod's trusted web console first. Only after confirming the replacement, remove the stale entry with `ssh-keygen -R "[$POD_IP]:$POD_PORT"` and reconnect.
 
-In Foxglove Studio, select **Open connection → Foxglove WebSocket**, enter `ws://localhost:8765` and open your saved layout. Start with an **Image** panel on `/camera/rgb`. Check that the red cube and green pad are visible. Close depth and point cloud panels if the stream lags.
+In Foxglove Studio, select **Open connection → Foxglove WebSocket**, enter `ws://localhost:8765` and open your saved layout. Start with an **Image** panel on `/camera/rgb`. The default tabletop scene includes red and blue cubes, a yellow cylinder, a purple block, an orange ball and a green pad. Close depth and point cloud panels if the stream lags.
 
 Foxglove displays ROS data from the pod. Opening it does not start motion.
 

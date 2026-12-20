@@ -59,6 +59,8 @@ class PickPlaceNode(Node):
         self.place_connect_timeout = p("place_connect_timeout", 5.0).value
         self.planning_timeout = p("planning_timeout", 90.0).value
         self.use_detection = p("use_detection", True).value
+        self.table_x = p("table_x", 0.36).value
+        self.table_y = p("table_y", 0.075).value
         self.floor_x = p("floor_x", 0.50).value
         self.floor_y = p("floor_y", -0.20).value
         self.support_z = p("support_z", 0.0).value
@@ -101,14 +103,16 @@ class PickPlaceNode(Node):
 
     def _support(self, query):
         # A plane has no detector box. Use the original scene's floor drop point.
-        if query.strip().removeprefix("the ") in ("floor", "ground", "ground plane"):
+        surface = query.strip().removeprefix("the ")
+        on_table = surface in ("table", "tabletop", "table top", "workbench")
+        if on_table or surface in ("floor", "ground", "ground plane"):
             pose = PoseStamped()
             pose.header.frame_id = "world"
-            pose.pose.position.x = self.floor_x
-            pose.pose.position.y = self.floor_y
+            pose.pose.position.x = self.table_x if on_table else self.floor_x
+            pose.pose.position.y = self.table_y if on_table else self.floor_y
             pose.pose.position.z = self.support_z
             pose.pose.orientation.w = 1.0
-            return ("floor", pose, (0., 0., 0.)), ""
+            return (surface, pose, (0., 0., 0.)), ""
         return self._locate(query)
 
     def _locate(self, query):
