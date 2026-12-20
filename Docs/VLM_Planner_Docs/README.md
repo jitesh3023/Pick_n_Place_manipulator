@@ -4,3 +4,5 @@ I am continuing from [Module 7 – MTC pick and place](../classical_docs/Module7
 
 1. [Why does pick and place work when “go right” fails?](01_architecture.md)
 2. [How I tested “go right” in Isaac Sim](02_relative_motion.md)
+3. [Trying Qwen3-VL on the 4090](03_qwen.md)
+4. [Did the gripper actually move?](04_execution.md)

@@ -1,4 +1,4 @@
-"""One-shot plan preview. No trajectory execution client."""
+"""Cartesian planning and optional Isaac Sim execution. Standalone CLI only previews."""
 import argparse
 import fcntl
 import math
@@ -41,7 +41,7 @@ def displacement(direction, distance, q):
         (2*(x*z-y*w), 2*(y*z+x*w))))
 
 
-def preview(node, action, value):
+def preview(node, action, value, *, execute=False):
     import rclpy
     from geometry_msgs.msg import Pose
     from moveit_msgs.srv import GetCartesianPath, GetPositionFK
@@ -58,6 +58,8 @@ def preview(node, action, value):
         return future.result()
 
     if action == "pick":
+        if execute:
+            raise ValueError("Pick is preview-only. Type preview first.")
         from ur5e_robotiq_pick_place.srv import PickPlace
         result = call(PickPlace, "/pick_place",
                       PickPlace.Request(instruction=value, plan_only=True), 180)
@@ -105,6 +107,10 @@ def preview(node, action, value):
     if not error <= .002:
         raise RuntimeError(f"Endpoint error {error*1000:.2f} mm exceeds 2 mm.")
     print(f"Endpoint error {error*1000:.3f} mm")
+    if execute:
+        from motion import run_motion
+        run_motion(node, result.solution, start, end, call)
+        return
     print(f"Preview only. Complete path, {len(path.points)} points. No motion requested.")
 
 
