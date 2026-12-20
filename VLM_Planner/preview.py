@@ -5,6 +5,7 @@ import math
 import re
 import time
 
+MAX_MOVE_MM = 400
 AXES = {"right": (1, 0), "left": (-1, 0), "up": (0, -1), "down": (0, 1)}
 CAMERA = "scene_camera_optical"
 TCP = "grasp_tcp"
@@ -26,8 +27,8 @@ def parse(prompt):
     if not (camera or view):
         raise ValueError("Relative to which frame? Add 'in camera view' for camera directions.")
     distance = float(amount) * {"cm": .01, "mm": .001, "m": 1.0}[unit]
-    if not .001 <= distance <= .20:
-        raise ValueError("Preview distance must be between 1 mm and 20 cm.")
+    if not .001 <= distance <= MAX_MOVE_MM / 1000:
+        raise ValueError(f"Move distance must be between 1 and {MAX_MOVE_MM} mm.")
     return direction, distance
 
 
@@ -93,6 +94,15 @@ def preview(node, action, value, *, execute=False):
     result = call(GetCartesianPath, "/compute_cartesian_path", req, 15)
     path = result.solution.joint_trajectory
     if result.error_code.val != 1 or not result.fraction >= .999999 or not path.points:
+        if result.fraction == 0:
+            from moveit_msgs.srv import GetStateValidity
+            request = GetStateValidity.Request(group_name=req.group_name)
+            request.robot_state.is_diff = True
+            status = call(GetStateValidity, "/check_state_validity", request, 5)
+            if not status.valid:
+                pairs = sorted({f"{c.contact_body_1} / {c.contact_body_2}" for c in status.contacts})
+                detail = ", ".join(pairs) or "check joint bounds and scene"
+                raise RuntimeError(f"Invalid starting pose ({detail}). No motion requested.")
         raise RuntimeError(f"Incomplete path ({result.fraction:.1%}), MoveIt code {result.error_code.val}")
     fk = GetPositionFK.Request(fk_link_names=[TCP])
     fk.header.frame_id = "world"

@@ -6,3 +6,4 @@ I am continuing from [Module 7 – MTC pick and place](../classical_docs/Module7
 2. [How I tested “go right” in Isaac Sim](02_relative_motion.md)
 3. [Trying Qwen3-VL on the 4090](03_qwen.md)
 4. [Did the gripper actually move?](04_execution.md)
+5. [Can I just talk to the arm?](05_conversation.md)

@@ -13,7 +13,7 @@ cd /workspace/Projects/Pick_n_Place_manipulator
 bash VLM_Planner/plan.sh
 ```
 
-I wait for `preview>` and type one prompt at a time. I use `exit` to unload the model. Each line starts a new request. I only load Qwen and read a fresh image from `/camera/rgb` when the direct parser cannot handle the wording. If I get a clarification I type the whole instruction again.
+I wait for `preview>` and type one prompt at a time. I use `exit` to unload the model. Each line starts a new request. I only load Qwen and read a fresh image from `/camera/rgb` when the direct parser cannot handle the wording. If I get a clarification I originally had to type the whole instruction again. I changed this in [the conversation test](05_conversation.md).
 
 When I use Qwen I can see its JSON in the terminal. The script accepts left, right, up and down in camera view from 1 to 200 mm, or the existing red cube to green pad task. For the pick I still use the detector running in the vision window. I only ask MoveIt for a plan.
 

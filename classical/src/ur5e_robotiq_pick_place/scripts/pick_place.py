@@ -56,8 +56,11 @@ class PickPlaceNode(Node):
         self.place_clearance = p("place_clearance", 0.005).value
         self.velocity_scaling = p("velocity_scaling", 0.2).value
         self.acceleration_scaling = p("acceleration_scaling", 0.2).value
+        self.place_connect_timeout = p("place_connect_timeout", 5.0).value
         self.planning_timeout = p("planning_timeout", 90.0).value
         self.use_detection = p("use_detection", True).value
+        self.floor_x = p("floor_x", 0.50).value
+        self.floor_y = p("floor_y", -0.20).value
         self.support_z = p("support_z", 0.0).value
         urdf = p("robot_description", "").value
         # every gripper link may touch the object and the Octomap during the task
@@ -96,6 +99,18 @@ class PickPlaceNode(Node):
             return None, err
         return {o.id: o for o in res.scene.world.collision_objects}, ""
 
+    def _support(self, query):
+        # A plane has no detector box. Use the original scene's floor drop point.
+        if query.strip().removeprefix("the ") in ("floor", "ground", "ground plane"):
+            pose = PoseStamped()
+            pose.header.frame_id = "world"
+            pose.pose.position.x = self.floor_x
+            pose.pose.position.y = self.floor_y
+            pose.pose.position.z = self.support_z
+            pose.pose.orientation.w = 1.0
+            return ("floor", pose, (0., 0., 0.)), ""
+        return self._locate(query)
+
     def _locate(self, query):
         """Return (object_id, PoseStamped centre, (sx, sy, sz)) for a text query."""
         if self.use_detection:
@@ -120,6 +135,12 @@ class PickPlaceNode(Node):
     # ---------- service ----------
     def _on_request(self, req, res):
         text = req.instruction.strip().lower()
+        if text.startswith("skill "):
+            try:
+                res.success, res.message = self._skill(text[6:], req.plan_only)
+            except Exception as exc:
+                res.message = str(exc)
+            return res
         match = INSTRUCTION.match(text)
         if not match:
             res.message = ("could not parse the instruction; use e.g. 'pick the red cube and place it on "
@@ -140,7 +161,7 @@ class PickPlaceNode(Node):
             place_x, place_y = float(xy[1]), float(xy[2])
             target_desc = f"({place_x:.2f}, {place_y:.2f})"
         else:
-            target, err = self._locate(target_text)
+            target, err = self._support(target_text)
             if not target:
                 res.message = f"target '{target_text}': {err}"
                 return res
@@ -164,8 +185,42 @@ class PickPlaceNode(Node):
         self.get_logger().info(res.message)
         return res
 
+    def _skill(self, command, plan_only):
+        # The planning scene, not a conversational assertion, determines attachment.
+        op, _, query = command.partition(" ")
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS
+        scene, err = self._call(self.scene_client, req, 5.0)
+        if not scene:
+            return False, err
+        attached = scene.scene.robot_state.attached_collision_objects
+        if op == "place":
+            if len(attached) != 1 or attached[0].link_name != self.hand_frame:
+                return False, "No single object attached at the gripper."
+            obj = attached[0].object
+            height = obj.primitives[0].dimensions[2]
+            target, err = self._support(query)
+            if not target:
+                return False, err
+            _, pose, size = target
+            pose.pose.position.z += (size[2] + height) / 2 + self.place_clearance
+            ok, message = self._run_task(obj.id, height, pose, plan_only, op)
+            pos = pose.pose.position
+            return ok, f"{query} centre target ({pos.x:.3f}, {pos.y:.3f}, {pos.z:.3f}) m: {message}"
+        if attached:
+            return False, "Object attached. Place it first."
+        if op in ("open", "close", "home") and not query:
+            return self._run_task(op, 0.05, None, plan_only, op)
+        if op == "hold" and query:
+            found, err = self._locate(query)
+            if not found:
+                return False, err
+            obj_id, _, size = found
+            return self._run_task(obj_id, size[2], None, plan_only, op)
+        return False, "Unknown skill"
+
     # ---------- MTC ----------
-    def _run_task(self, obj_id, obj_height, place_pose, plan_only):
+    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer"):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -228,81 +283,105 @@ class PickPlaceNode(Node):
             return stage
 
         current = stages.CurrentState("current")
+        if op == "place":
+            place_gen = stages.GeneratePlacePose("generate place pose")
+            place_gen.setMonitoredStage(current)
         task.add(current)
+        if op in ("open", "close"):
+            task.add(gripper(op, op))
+        if op in ("hold", "transfer", "place"):
+            # The camera also sees the object, the target and the floor as Octomap voxels.
+            # Only the hand and the object may touch them; the arm links keep avoiding them.
+            allow = stages.ModifyPlanningScene("allow hand/object vs octomap")
+            allow.allowCollisions(OCTOMAP, self.hand_links + [obj_id], True)
+            task.add(allow)
 
-        # The camera also sees the object, the target and the floor as Octomap voxels.
-        # Only the hand and the object may touch them; the arm links keep avoiding them.
-        allow = stages.ModifyPlanningScene("allow hand/object vs octomap")
-        allow.allowCollisions(OCTOMAP, self.hand_links + [obj_id], True)
-        task.add(allow)
+        if op in ("hold", "transfer"):
+            # MTC takes ownership on add(), after which the Python handle is unusable,
+            # so generators get their monitored stage before that stage is added.
+            open_hand = gripper("open hand", "open")
+            grasps = stages.GenerateGraspPose("generate grasp pose")
+            grasps.setMonitoredStage(open_hand)
+            attach = stages.ModifyPlanningScene("attach object")
+            attach.attachObject(obj_id, self.hand_frame)
+            if op == "transfer":
+                place_gen = stages.GeneratePlacePose("generate place pose")
+                place_gen.setMonitoredStage(attach)
+            task.add(open_hand)
 
-        # MTC takes ownership on add(), after which the Python handle is unusable,
-        # so generators get their monitored stage before that stage is added.
-        open_hand = gripper("open hand", "open")
-        grasps = stages.GenerateGraspPose("generate grasp pose")
-        grasps.setMonitoredStage(open_hand)
-        attach = stages.ModifyPlanningScene("attach object")
-        attach.attachObject(obj_id, self.hand_frame)
-        place_gen = stages.GeneratePlacePose("generate place pose")
-        place_gen.setMonitoredStage(attach)
-        task.add(open_hand)
+            task.add(connect("move to pick"))
 
-        task.add(connect("move to pick"))
+            pick = core.SerialContainer("pick object")
+            pick.add(move_relative("approach", -1.0, self.approach))
 
-        pick = core.SerialContainer("pick object")
-        pick.add(move_relative("approach", -1.0, self.approach))
+            grasps.eef = self.eef
+            grasps.object = obj_id
+            grasps.angle_delta = math.pi / 2
+            grasps.pregrasp = "open"
+            grasps.grasp = "close"
+            grasp_ik = stages.ComputeIK("grasp pose IK", grasps)
+            grasp_ik.eef = self.eef
+            grasp_ik.group = self.arm
+            grasp_ik.ik_frame = grasp_frame
+            grasp_ik.max_ik_solutions = 8
+            grasp_ik.min_solution_distance = 1.0
+            grasp_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
+            pick.add(grasp_ik)
 
-        grasps.eef = self.eef
-        grasps.object = obj_id
-        grasps.angle_delta = math.pi / 2
-        grasps.pregrasp = "open"
-        grasps.grasp = "close"
-        grasp_ik = stages.ComputeIK("grasp pose IK", grasps)
-        grasp_ik.eef = self.eef
-        grasp_ik.group = self.arm
-        grasp_ik.ik_frame = grasp_frame
-        grasp_ik.max_ik_solutions = 8
-        grasp_ik.min_solution_distance = 1.0
-        grasp_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
-        pick.add(grasp_ik)
+            allow_hand = stages.ModifyPlanningScene("allow hand vs object")
+            allow_hand.allowCollisions(obj_id, self.hand_links, True)
+            pick.add(allow_hand)
+            pick.add(gripper("close hand", "close"))
+            # Permit cube/support contact only while lifting off the pad.
+            if obj_id == "red_cube":
+                contact = stages.ModifyPlanningScene("cube resting on pad")
+                contact.allowCollisions("red_cube", ["green_pad"], True)
+                pick.add(contact)
+            pick.add(attach)
+            pick.add(move_relative("lift", 1.0, self.lift))
+            if obj_id == "red_cube":
+                clear = stages.ModifyPlanningScene("cube clear of pad")
+                clear.allowCollisions("red_cube", ["green_pad"], False)
+                pick.add(clear)
+            task.add(pick)
 
-        allow_hand = stages.ModifyPlanningScene("allow hand vs object")
-        allow_hand.allowCollisions(obj_id, self.hand_links, True)
-        pick.add(allow_hand)
-        pick.add(gripper("close hand", "close"))
-        pick.add(attach)
-        pick.add(move_relative("lift", 1.0, self.lift))
-        task.add(pick)
+        if op in ("place", "transfer"):
+            connection = connect("move to place")
+            if op == "place":
+                connection.timeout = min(self.place_connect_timeout, self.planning_timeout)
+            task.add(connection)
 
-        task.add(connect("move to place"))
+            place = core.SerialContainer("place object")
+            # Plan backwards from the release pose so OMPL connects above the surface.
+            if op == "place":
+                place.add(move_relative("lower to place", -1.0, self.approach))
+            place_gen.object = obj_id
+            place_gen.pose = place_pose
+            place_ik = stages.ComputeIK("place pose IK", place_gen)
+            place_ik.eef = self.eef
+            place_ik.group = self.arm
+            # GeneratePlacePose yields the object's target pose, so solve IK for the attached object
+            object_frame = PoseStamped()
+            object_frame.header.frame_id = obj_id
+            place_ik.ik_frame = object_frame
+            place_ik.max_ik_solutions = 6 if op == "place" else 2
+            place_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
+            place.add(place_ik)
+            place.add(gripper("release", "open"))
+            forbid = stages.ModifyPlanningScene("forbid hand vs object")
+            forbid.allowCollisions(obj_id, self.hand_links, False)
+            place.add(forbid)
+            detach = stages.ModifyPlanningScene("detach object")
+            detach.detachObject(obj_id, self.hand_frame)
+            place.add(detach)
+            place.add(move_relative("retreat", 1.0, self.lift))
+            task.add(place)
 
-        place = core.SerialContainer("place object")
-        place_gen.object = obj_id
-        place_gen.pose = place_pose
-        place_ik = stages.ComputeIK("place pose IK", place_gen)
-        place_ik.eef = self.eef
-        place_ik.group = self.arm
-        # GeneratePlacePose yields the object's target pose, so solve IK for the attached object
-        object_frame = PoseStamped()
-        object_frame.header.frame_id = obj_id
-        place_ik.ik_frame = object_frame
-        place_ik.max_ik_solutions = 2
-        place_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
-        place.add(place_ik)
-        place.add(gripper("release", "open"))
-        forbid = stages.ModifyPlanningScene("forbid hand vs object")
-        forbid.allowCollisions(obj_id, self.hand_links, False)
-        place.add(forbid)
-        detach = stages.ModifyPlanningScene("detach object")
-        detach.detachObject(obj_id, self.hand_frame)
-        place.add(detach)
-        place.add(move_relative("retreat", 1.0, self.lift))
-        task.add(place)
-
-        home = stages.MoveTo("return home", pipeline)
-        home.group = self.arm
-        home.setGoal("home")
-        task.add(home)
+        if op in ("home", "transfer"):
+            home = stages.MoveTo("return home", pipeline)
+            home.group = self.arm
+            home.setGoal("home")
+            task.add(home)
 
         self.task = task  # keeps the planners alive and the solution visible in RViz
         try:
@@ -316,7 +395,8 @@ class PickPlaceNode(Node):
         task.publish(solution)
         if plan_only:
             return True, f"planned, not executed"
-        return self._execute(solution.toMsg())
+        ok, msg = self._execute(solution.toMsg())
+        return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
 
     def _execute(self, solution_msg):
         # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact

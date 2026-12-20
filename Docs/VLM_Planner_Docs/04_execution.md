@@ -10,7 +10,7 @@ preview> execute
 execute> go right 1 cm in camera view
 ```
 
-The second request plans again from the current pose and moves the simulated arm immediately. For a move interpreted by Qwen I also confirm the direction and distance. Pick and place is still preview only.
+The second request plans again from the current pose and asks me to confirm before moving the simulated arm. For a move interpreted by Qwen I also confirm the direction and distance. Pick and place is still preview only.
 
 I check the starting joints against /isaac_joint_states before sending the trajectory to /execute_trajectory. After MoveIt finishes I use /compute_fk with feedback from Isaac to calculate the position of grasp_tcp in world coordinates.
 

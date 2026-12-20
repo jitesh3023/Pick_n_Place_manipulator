@@ -10,7 +10,7 @@ class TestPreview(unittest.TestCase):
                 parse(prompt)
 
     def test_limits(self):
-        for prompt in ["go 0 mm right in camera view", "go 21 cm left in camera view",
+        for prompt in ["go 0 mm right in camera view", "go 41 cm left in camera view",
                        "move -1 m up in camera view", PICK + " then execute"]:
             with self.assertRaises(ValueError):
                 parse(prompt)

@@ -203,7 +203,12 @@ class ObjectDetector(Node):
                            f"(need {self.min_points})")
             return res
 
-        pose, size = self._fit_box(points)
+        try:
+            pose, size = self._validated_box(query, points)
+        except ValueError as exc:
+            self._publish_debug(rgb, res.bbox, query, ok=False)
+            res.message = str(exc)
+            return res
         res.pose = PoseStamped()
         res.pose.header.frame_id = self.target_frame
         res.pose.header.stamp = depth_msg.header.stamp
@@ -239,6 +244,23 @@ class ObjectDetector(Node):
         tr = tf.transform.translation
         return cam @ r.T + np.array([tr.x, tr.y, tr.z]), None
 
+    def _validated_box(self, query, points):
+        # The fixed scene has a 50 mm red cube on the floor or the 20 mm pad.
+        # Depth at the gripper edge can be much closer than the red surface.
+        if re.sub(r"[^a-z0-9]+", "_", query).strip("_") != "red_cube":
+            return self._fit_box(points)
+        top = float(np.median(points[:, 2]))
+        face = points[np.abs(points[:, 2] - top) <= .003]
+        if (min(abs(top - self.support_z - h) for h in (.05, .07)) > .003
+                or len(face) < max(self.min_points, .6 * len(points))):
+            raise ValueError("Unreliable cube depth. Scene unchanged. Move the gripper clear and retry.")
+        pose, size = self._fit_box(face)
+        if not all(.040 <= side <= .055 for side in (size.x, size.y)):
+            raise ValueError("Incomplete cube face. Scene unchanged. Move the gripper clear and retry.")
+        pose.position.z = top - .025
+        size.x = size.y = size.z = .050
+        return pose, size
+
     def _fit_box(self, points):
         xy = points[:, :2]
         lo, hi = np.percentile(xy, 1, axis=0), np.percentile(xy, 99, axis=0)
@@ -264,6 +286,7 @@ class ObjectDetector(Node):
         obj.primitive_poses.append(Pose())  # relative to obj.pose
         obj.operation = CollisionObject.ADD  # ADD with an existing id replaces it
         scene = PlanningScene(is_diff=True)
+        scene.robot_state.is_diff = True
         scene.world.collision_objects.append(obj)
 
         future = self.scene_client.call_async(ApplyPlanningScene.Request(scene=scene))
