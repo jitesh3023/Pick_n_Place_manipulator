@@ -1,0 +1,6 @@
+# VLM Planner
+
+I am continuing from [Module 7 – MTC pick and place](../classical_docs/Module7:MTC_pick_and_place.md). I will keep the setup steps and the results of the prompts I test here, separate from the classical modules.
+
+1. [Why does pick and place work when “go right” fails?](01_architecture.md)
+2. [How I tested “go right” in Isaac Sim](02_relative_motion.md)

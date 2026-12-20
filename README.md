@@ -17,6 +17,24 @@ Use this guide from start to finish each time you create a pod on the existing n
 - Use the Ubuntu 24.04 template with `NVIDIA_DRIVER_CAPABILITIES=all` and an RTX 4090 if available.
 - Enable SSH over TCP. Copy the current public IP and mapped SSH port from **Connect**. Keep port 8765 private and use the tunnel below.
 
+### Keep VS Code Remote SSH extensions and Codex chats across pods
+
+**Before terminating the current pod**, close the remote VS Code window and run this in a separate SSH terminal as root. Repeat after each work session you want to keep. Wait for the saved message before terminating the pod.
+
+```bash
+bash /workspace/Projects/Pick_n_Place_manipulator/cloud/pod_editor.sh save
+```
+
+**On each new pod**, run this over regular SSH before the first VS Code or Codex connection. Skip it if you have never saved a snapshot. Restore stops if any destination already exists.
+
+```bash
+bash /workspace/Projects/Pick_n_Place_manipulator/cloud/pod_editor.sh restore
+```
+
+Connect with VS Code Remote SSH and choose **File → Open Workspace from File**. Open `/workspace/Projects/Pick_n_Place_manipulator/Pick_n_Place_manipulator.code-workspace` each time. Sign into Codex again if prompted. Chats from other working directories may appear under other projects.
+
+The snapshot at `/workspace/.pod-editor/editor.tar` contains remote extensions, remote machine settings and Codex session files and index. Each save replaces the previous snapshot. Use one pod at a time and only a trusted private volume. Anyone with volume access may read prompts, code and settings or modify extension code. Codex login credentials, local databases and laptop extensions are excluded. The Codex sidebar may need to rebuild its history from the session files.
+
 ## 2. Install dependencies on the new container
 
 Run the pod commands as root in a fresh Bash terminal **outside tmux**. Stay in this terminal for the remaining pod steps. The parentheses keep the system ROS environment out of Isaac Sim.
