@@ -2,7 +2,7 @@
 
 Use this guide from start to finish each time you create a pod on the existing network volume. It assumes the project, setup scripts and Isaac Sim environment are already on that volume. You only need Foxglove Studio and SSH on the laptop. Local Isaac Sim and RViz can stay closed.
 
-**One tmux session named `sim` keeps the pod running after SSH disconnects.** Each window runs a separate part of the project. For camera viewing alone, stop after step 4. For pick and place, use all four windows.
+**One tmux session named `sim` keeps the pod running after SSH disconnects.** Each window runs a separate part of the project. For camera viewing alone, stop after step 4. For pick and place, use all five windows.
 
 | Window | What it runs |
 | --- | --- |
@@ -10,6 +10,7 @@ Use this guide from start to finish each time you create a pod on the existing n
 | motion | MoveIt, robot state publisher and arm and gripper controllers |
 | vision | Grounding DINO Tiny or Florence-2 on CUDA and the /detect_object service |
 | task | MoveIt Task Constructor and the /pick_place service |
+| grasps | GraspGenX proposals for MoveIt Task Constructor |
 
 ## 1. Create the pod
 
@@ -89,11 +90,11 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:127.0.0.1:8765 \
 
 Leave the quiet terminal open. If SSH reports a changed host key, verify the new fingerprint using the pod's trusted web console first. Only after confirming the replacement, remove the stale entry with `ssh-keygen -R "[$POD_IP]:$POD_PORT"` and reconnect.
 
-In Foxglove Studio, select **Open connection → Foxglove WebSocket**, enter `ws://localhost:8765` and open your saved layout. Start with an **Image** panel on `/camera/rgb`. The default tabletop scene includes red and blue cubes, a yellow cylinder, a purple block, an orange ball and a green pad. Close depth and point cloud panels if the stream lags.
+In Foxglove Studio, select **Open connection → Foxglove WebSocket**, enter `ws://localhost:8765` and open your saved layout. Start with an **Image** panel on `/camera/rgb`. The default tabletop scene includes red and blue cubes, a yellow cylinder, a purple block, an orange ball and an open green bin. Close depth and point cloud panels if the stream lags.
 
 Foxglove displays ROS data from the pod. Opening it does not start motion.
 
-## 5. Start the remaining three windows on the pod
+## 5. Start the remaining four windows on the pod
 
 Back in the original pod terminal, check the persistent vision environment. If this fails, see the recovery section below before continuing.
 
@@ -102,10 +103,10 @@ cd /workspace/Projects/Pick_n_Place_manipulator
 (source /opt/ros/jazzy/setup.bash && /workspace/envs/pick/bin/python -c 'import cv_bridge, torch, transformers; print(torch.cuda.get_device_name(0))')
 ```
 
-After the GPU name appears, start the missing windows. This block skips any that already exist.
+On a volume without GraspGenX weights and dependencies, run `bash VLM_Planner/setup.sh --grasps` once. After the GPU name appears, start the missing windows. This block skips any that already exist.
 
 ```bash
-for mode in motion vision task; do
+for mode in motion vision task grasps; do
   if ! tmux list-windows -t sim -F '#W' | grep -Fxq "$mode"; then
     tmux new-window -d -t sim: -n "$mode" -c "$PWD" \
       "bash cloud/start_task.sh $mode > /tmp/pick-$mode.log 2>&1"
@@ -117,7 +118,7 @@ tmux list-windows -t sim
 Give the nodes time to start. The first model download can take several minutes. Repeat these checks until ready.
 
 ```bash
-tail -n 5 /tmp/pick-{motion,vision,task}.log
+tail -n 5 /tmp/pick-{motion,vision,task,grasps}.log
 (
   source /opt/ros/jazzy/setup.bash
   ros2 control list_controllers
@@ -125,7 +126,13 @@ tail -n 5 /tmp/pick-{motion,vision,task}.log
 )
 ```
 
-Confirm that `arm_controller`, `gripper_controller` and `joint_state_broadcaster` are active, both services appear and the vision log shows the selected detector loading on CUDA. The three windows write their output to the logs above, so an empty window is normal.
+Confirm that `arm_controller`, `gripper_controller` and `joint_state_broadcaster` are active, both services appear and the vision log shows the selected detector loading on CUDA. Wait for `Ready for /object_detector/object_cloud` in `/tmp/pick-grasps.log`. The four windows write their output to the logs above, so an empty window is normal.
+
+To preview a full GraspGenX plan without moving the robot, run this from the project root. Keep the `graspgenx` prefix. Plain pick commands use the classical grasp generator.
+
+```bash
+bash VLM_Planner/plan.sh 'graspgenx pick the red cube and place it in the green bin'
+```
 
 ## 6. Enter your prompt
 
@@ -139,8 +146,8 @@ python3 cloud/task_cli.py
 The launcher sources ROS automatically. At the `robot>` prompt, type one line at a time. A plain pick instruction **moves the simulated robot**. Prefix it with `plan` to preview without motion.
 
 ```text
-plan pick the red cube and place it on the green pad
-pick the red cube and place it on the green pad
+plan pick the red cube and place it in the green bin
+pick the red cube and place it in the green bin
 ```
 
 Wait for the result before entering another instruction. Execution detects the objects and replans. To request a return to the original area, try `pick the red cube and put it at 0.5 -0.2`. Coordinates are world X and Y in metres on the ground plane. This requires a visible cube and a reachable target. The parser supports single pick-and-place requests, with a named destination or an X Y pair.
@@ -152,7 +159,7 @@ Wait for the result before entering another instruction. Execution detects the o
 | `model dino` | Use Grounding DINO Tiny (pod default) |
 | `model florence` | Use Florence-2 Base |
 | `clear_map` | When idle with an empty gripper, confirm with `y` to restart the motion window and rebuild OctoMap from depth. Isaac and the detector stay running. |
-| `reset` | After confirmation, restart the four project windows and reload the default scene. Allow several minutes. Reconnect Foxglove if needed. |
+| `reset` | After confirmation, restart the active project windows and reload the default scene. Allow several minutes. Reconnect Foxglove if needed. |
 | `help` | Show examples |
 | `exit` | Close the prompt and leave the simulator running |
 
@@ -173,7 +180,7 @@ Use reset only when the robot is idle. A reset discards the current simulation s
 - **Finish for the day** by stopping the windows below, closing the laptop tunnel with Ctrl+C and stopping or terminating the pod in RunPod. Preserve the network volume.
 
 ```bash
-for window in task vision motion isaac; do
+for window in task grasps vision motion isaac; do
   if tmux list-windows -t sim -F '#W' 2>/dev/null | grep -Fxq "$window"; then
     tmux send-keys -t "sim:$window" C-c
   fi

@@ -3,7 +3,7 @@
 
 Service: /pick_place (ur5e_robotiq_pick_place/srv/PickPlace)
     ros2 service call /pick_place ur5e_robotiq_pick_place/srv/PickPlace \
-        "{instruction: 'pick the red cube and place it on the green pad'}"
+        "{instruction: 'pick the red cube and place it in the green bin'}"
 
 Two ROS client libraries live in this process: rclpy for the service and the
 /detect_object + /get_planning_scene calls, and MTC's own rclcpp binding for planning.
@@ -39,6 +39,22 @@ INSTRUCTION = re.compile(
 NUMBER = r"[-+]?\d*\.?\d+"
 XY = re.compile(rf"^\(?\s*({NUMBER})\s*[, ]\s*({NUMBER})\s*\)?$")
 OCTOMAP = "<octomap>"
+# Fixed world coordinates in ur5e_robotiq_scene.usd. Reserve the entire
+# bin through the rim for its walls and contents, including previous drops.
+BIN_NAMES = {"bin", "box", "container", "box container", "green bin", "green box",
+             "green container", "green box container", "green pad"}
+BIN_X, BIN_Y, BIN_HEIGHT = .50, .355, .095
+DROP_GAP = .04
+
+
+def bin_obstacle():
+    box = CollisionObject(id="green_bin")
+    box.header.frame_id = "world"
+    box.pose.position.x, box.pose.position.y = BIN_X, BIN_Y
+    box.pose.position.z = BIN_HEIGHT / 2
+    box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[.24, .21, BIN_HEIGHT])]
+    box.primitive_poses = [PoseStamped().pose]
+    return box
 
 
 def slug(text):
@@ -110,6 +126,12 @@ class PickPlaceNode(Node):
     def _support(self, query):
         # A plane has no detector box. Use the original scene's floor drop point.
         surface = query.strip().removeprefix("the ")
+        if surface in BIN_NAMES:
+            pose = PoseStamped()
+            pose.header.frame_id = "world"
+            pose.pose.position.x, pose.pose.position.y = BIN_X, BIN_Y
+            pose.pose.position.z = BIN_HEIGHT + DROP_GAP
+            return ("green_bin", pose, (0., 0., 0.)), ""
         on_table = surface in ("table", "tabletop", "table top", "workbench")
         if on_table or surface in ("floor", "ground", "ground plane"):
             pose = PoseStamped()
@@ -156,16 +178,44 @@ class PickPlaceNode(Node):
             raise RuntimeError(err)
         state = snapshot.scene.robot_state
         held = [a.object.id for a in state.attached_collision_objects]
+        joints = dict(zip(state.joint_state.name, state.joint_state.position))
         if not plan_only:
             if not self.get_parameter("use_sim_time").value or not self.use_detection:
                 raise RuntimeError("GraspGenX execution requires the Isaac Sim launch configuration.")
-            joints = dict(zip(state.joint_state.name, state.joint_state.position))
             if held or not abs(joints.get("robotiq_85_left_knuckle_joint", math.inf)) < .02:
                 raise RuntimeError("GraspGenX needs an open, empty gripper.")
-        return held
+        return held, joints
+
+    @staticmethod
+    def _clearance_goal(joints):
+        # The startup lift would lower the arm after a previous return home.
+        shoulder = joints.get("shoulder_lift_joint")
+        if shoulder is None or not math.isfinite(shoulder):
+            raise RuntimeError("Missing or invalid shoulder lift position.")
+        if shoulder > -.35:
+            return {"shoulder_lift_joint": -.35}
+        return None
+
+    def _valid_tcps(self, selection, result):
+        center = result.pose.pose.position
+        size = result.size
+        radius = .5 * math.hypot(size.x, size.y, size.z) + .04
+        candidates = []
+        for rank, pose in enumerate(selection.poses[:6], 1):
+            q, pos = pose.orientation, pose.position
+            distance = math.dist((pos.x, pos.y, pos.z), (center.x, center.y, center.z))
+            if not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=1e-5):
+                self.get_logger().warning(f"Skipping GraspGenX TCP {rank}: invalid orientation")
+            elif not distance < radius:
+                self.get_logger().warning(
+                    f"Skipping GraspGenX TCP {rank}: distance {distance:.4f} m outside radius {radius:.4f} m")
+            else:
+                candidates.append(PoseStamped(header=selection.header, pose=pose))
+        return candidates
 
     def _learned(self, obj, target, plan_only):
-        held = self._learned_hand(plan_only)
+        held, joints = self._learned_hand(plan_only)
+        clearance_goal = self._clearance_goal(joints)
         if obj == target or slug(obj) in held or slug(target) in held:
             return False, "Choose distinct objects on the table."
         table = CollisionObject(id="preview_table")
@@ -182,11 +232,11 @@ class PickPlaceNode(Node):
                     timeout=40.)
 
         for query in (target, obj):
-            if query == target and target in ("table", "tabletop", "workbench"):
+            if query == target and target in BIN_NAMES | {"table", "tabletop", "workbench"}:
                 (_, place, _), _ = self._support(target)
                 place.pose.position.z += self.place_clearance
                 continue
-            # Only resample a confirmed empty selection, never a motion request.
+            # Only resample when no usable candidate remains, never a motion request.
             attempts = 3 if query == obj else 1
             for attempt in range(1, attempts + 1):
                 with self.received:
@@ -199,7 +249,10 @@ class PickPlaceNode(Node):
                 selection = selection_for(result.pose.header)
                 if selection is None:
                     return False, f"No matching cloud response for {query}. Check the grasps node."
-                if query == target or selection.poses:
+                if query == target:
+                    break
+                candidates = self._valid_tcps(selection, result)
+                if candidates:
                     break
                 self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
             else:
@@ -213,21 +266,12 @@ class PickPlaceNode(Node):
                 place = copy.deepcopy(result.pose)
                 place.pose.position.z += size.z/2 + self.place_clearance
         place.pose.position.z += size.z/2
-        candidates = []
-        for pose in selection.poses[:6]:
-            tcp = PoseStamped(header=selection.header, pose=pose)
-            q = tcp.pose.orientation
-            if not math.isclose(math.hypot(q.x,q.y,q.z,q.w), 1., abs_tol=1e-5):
-                return False, "No valid GraspGenX selection for this detection."
-            a, b = tcp.pose.position, result.pose.pose.position
-            if not math.dist((a.x,a.y,a.z),(b.x,b.y,b.z)) < .5*math.hypot(size.x,size.y,size.z)+.04:
-                return False, "Selected TCP is outside the detected object region."
-            candidates.append(tcp)
         label = f"GraspGenX {obj} -> {target}"
         if held:
             label += f" (hypothetical empty hand, excluded {held})"
         self.get_logger().info(label)
-        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held))
+        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal),
+                                 bin_drop=target in BIN_NAMES)
         return ok, f"{label}: {msg}"
 
     # ---------- service ----------
@@ -236,7 +280,7 @@ class PickPlaceNode(Node):
         if text.startswith("graspgenx "):
             match = INSTRUCTION.fullmatch(text.removeprefix("graspgenx ").strip())
             if not match:
-                res.message = "Use graspgenx pick the blue cube and place it on the green pad"
+                res.message = "Use graspgenx pick the blue cube and place it in the green bin"
                 return res
             try:
                 res.success, res.message = self._learned(match["obj"], match["target"], req.plan_only)
@@ -251,8 +295,8 @@ class PickPlaceNode(Node):
             return res
         match = INSTRUCTION.match(text)
         if not match:
-            res.message = ("could not parse the instruction; use e.g. 'pick the red cube and place it on "
-                           "the green pad' or 'pick the red cube and put it at 0.5 0.3'")
+            res.message = ("could not parse the instruction; use e.g. 'pick the red cube and place it in "
+                           "the green bin' or 'pick the red cube and put it at 0.5 0.3'")
             return res
         obj_query, target_text = match["obj"], match["target"]
         self.get_logger().info(f"pick '{obj_query}' -> place on '{target_text}'")
@@ -284,7 +328,8 @@ class PickPlaceNode(Node):
         place_pose.pose.position.z = surface_z + obj_size[2] / 2.0 + self.place_clearance
 
         try:
-            ok, msg = self._run_task(obj_id, obj_size[2], place_pose, plan_only=req.plan_only)
+            ok, msg = self._run_task(obj_id, obj_size[2], place_pose, plan_only=req.plan_only,
+                                     bin_drop=target_text in BIN_NAMES)
         except Exception as e:  # noqa: BLE001 - never leave the service caller hanging
             self.get_logger().error(f"task failed: {e!r}")
             ok, msg = False, f"error: {e}"
@@ -312,7 +357,7 @@ class PickPlaceNode(Node):
                 return False, err
             _, pose, size = target
             pose.pose.position.z += (size[2] + height) / 2 + self.place_clearance
-            ok, message = self._run_task(obj.id, height, pose, plan_only, op)
+            ok, message = self._run_task(obj.id, height, pose, plan_only, op, bin_drop=query in BIN_NAMES)
             pos = pose.pose.position
             return ok, f"{query} centre target ({pos.x:.3f}, {pos.y:.3f}, {pos.z:.3f}) m: {message}"
         if attached:
@@ -328,7 +373,7 @@ class PickPlaceNode(Node):
         return False, "Unknown skill"
 
     # ---------- MTC ----------
-    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None):
+    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None, bin_drop=False):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -395,8 +440,12 @@ class PickPlaceNode(Node):
             place_gen = stages.GeneratePlacePose("generate place pose")
             place_gen.setMonitoredStage(current)
         task.add(current)
+        if self.use_detection or bin_drop:
+            reserve = stages.ModifyPlanningScene("protect bin and contents")
+            reserve.addObject(bin_obstacle())
+            task.add(reserve)
         if learned:
-            candidates, boxes, held = learned
+            candidates, boxes, held, clearance_goal = learned
             if held and not plan_only:
                 raise ValueError("Cannot execute a hypothetical empty-hand plan.")
             for name in held:
@@ -447,10 +496,11 @@ class PickPlaceNode(Node):
             task.add(open_hand)
 
             if learned:
-                raise_arm = stages.MoveTo("clear tabletop", joint_planner)
-                raise_arm.group = self.arm
-                raise_arm.setGoal({"shoulder_lift_joint": -.35})
-                task.add(raise_arm)
+                if clearance_goal is not None:
+                    raise_arm = stages.MoveTo("clear tabletop", joint_planner)
+                    raise_arm.group = self.arm
+                    raise_arm.setGoal(clearance_goal)
+                    task.add(raise_arm)
                 ready = stages.MoveTo("prepare from home", pipeline)
                 ready.group = self.arm
                 ready.setGoal("home")
@@ -477,17 +527,8 @@ class PickPlaceNode(Node):
             allow_hand.allowCollisions(obj_id, self.hand_links, True)
             pick.add(allow_hand)
             pick.add(gripper("close hand", "close"))
-            # Permit cube/support contact only while lifting off the pad.
-            if obj_id == "red_cube":
-                contact = stages.ModifyPlanningScene("cube resting on pad")
-                contact.allowCollisions("red_cube", ["green_pad"], True)
-                pick.add(contact)
             pick.add(attach)
             pick.add(move_relative("lift", 1.0, self.lift))
-            if obj_id == "red_cube":
-                clear = stages.ModifyPlanningScene("cube clear of pad")
-                clear.allowCollisions("red_cube", ["green_pad"], False)
-                pick.add(clear)
             task.add(pick)
 
         if op in ("place", "transfer"):
@@ -519,6 +560,12 @@ class PickPlaceNode(Node):
             detach = stages.ModifyPlanningScene("detach object")
             detach.detachObject(obj_id, self.hand_frame)
             place.add(detach)
+            if bin_drop:
+                # Isaac applies gravity. MoveIt would leave a phantom obstacle
+                # at release height. Keep the reserved bin volume instead.
+                drop = stages.ModifyPlanningScene("drop into protected bin")
+                drop.removeObject(obj_id)
+                place.add(drop)
             place.add(move_relative("retreat", 1.0, self.lift))
             task.add(place)
 

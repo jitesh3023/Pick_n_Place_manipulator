@@ -7,4 +7,4 @@ I am continuing from [Module 7 – MTC pick and place](../classical_docs/Module7
 3. [Trying Qwen3-VL on the 4090](03_qwen.md)
 4. [Did the gripper actually move?](04_execution.md)
 5. [Can I just talk to the arm?](05_conversation.md)
-6. [How I added SAM to the object detector](sam_integration.md)
+6. [How I added SAM to the object detector](06_sam_integration.md)

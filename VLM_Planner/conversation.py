@@ -13,10 +13,10 @@ Return ONLY a JSON array of 1-6 tool calls in order. Use these exact forms:
 {"tool":"gripper","position":"open"} or "close" for the empty hand.
 {"tool":"home"} for return to home.
 {"tool":"hold","object":"red cube"} for pick up, grasp, lift or hold without a destination.
-{"tool":"place","target":"green pad"} for release onto a named support after a grasp.
+{"tool":"place","target":"green bin"} for release into the bin or onto a named support after a grasp.
 A polite request to pick up X FROM Y means hold X. Y is its source, never its destination.
 The hold tool already detects X. Detection alone only answers location questions.
-For pick and place return ONE array, e.g. [{"tool":"hold","object":"red cube"},{"tool":"place","target":"green pad"}].
+For pick and place return ONE array, e.g. [{"tool":"hold","object":"red cube"},{"tool":"place","target":"green bin"}].
 Do not add a place when asked to hold.
 Use short lowercase object names without 'the'. Resolve pronouns from history. A preview never moves anything.
 For a move require a distance in mm, cm or m and camera/image/screen frame from user turns.

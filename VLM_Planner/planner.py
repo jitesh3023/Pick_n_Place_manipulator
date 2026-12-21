@@ -28,8 +28,8 @@ def checked_action(prompt, raw):
     action, value = validate(raw)
     text = prompt.lower()
     if action == "pick":
-        if "red cube" not in text or "green pad" not in text:
-            raise ValueError("Specify both the red cube and green pad.")
+        if "red cube" not in text or not any(name in text for name in ("green bin", "green pad")):
+            raise ValueError("Specify both the red cube and green bin.")
         return action, value
     words = "zero one two three four five six seven eight nine ten".split()
     numbers = "|".join(words)

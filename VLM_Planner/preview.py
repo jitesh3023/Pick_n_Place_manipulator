@@ -9,7 +9,7 @@ MAX_MOVE_MM = 400
 AXES = {"right": (1, 0), "left": (-1, 0), "up": (0, -1), "down": (0, 1)}
 CAMERA = "scene_camera_optical"
 TCP = "grasp_tcp"
-PICK = "pick the red cube and place it on the green pad"
+PICK = "pick the red cube and place it in the green bin"
 
 
 def parse(prompt):
