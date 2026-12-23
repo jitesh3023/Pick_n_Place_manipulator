@@ -167,6 +167,10 @@ class ObjectDetector(Node):
 
     async def _on_detect(self, req, res):
         query = req.query.strip().lower()
+        # All clients must use the same MoveIt ID for this one scene object.
+        # Otherwise the second box blocks gripper closure on the first.
+        if re.fullmatch(r"(?:the )?(?:pink|purple|magenta)[ _-]+(?:block|cuboid)", query):
+            query = "purple block"
         if not query:
             res.message = "empty query"
             return res
@@ -189,7 +193,8 @@ class ObjectDetector(Node):
             res.message = f"{self.model_id} inference failed: {e}"
             return res
         self.get_logger().info(f"'{query}': {len(boxes)} box(es) in {time.time() - t:.3f} s: {boxes}")
-        if not boxes:
+        compact_prompt = self.use_sam and query in ("blue cube", "yellow cylinder")
+        if not boxes and not compact_prompt:
             res.message = f"{self.model_id} found nothing for '{query}'"
             return res
         # A higher scoring box can include a differently coloured support.
@@ -202,6 +207,16 @@ class ObjectDetector(Node):
             colour_mask.fill(False)
             for lo, hi in COLOURS[colour_words[0]]:
                 colour_mask |= cv2.inRange(hsv, np.array(lo), np.array(hi)) > 0
+        if compact_prompt:
+            # The detector can miss small objects next to the bin.
+            # Only use a unique compact component as an additional SAM prompt.
+            _, _, stats, _ = cv2.connectedComponentsWithStats(colour_mask.astype(np.uint8))
+            regions = [(int(x), int(y), int(x + width), int(y + height))
+                       for x, y, width, height, area in stats[1:]
+                       if area >= self.min_points and area >= .6 * width * height
+                       and .65 <= width / height <= 1.55]
+            if len(regions) == 1:
+                boxes = [*boxes, regions[0]]
         for x0, y0, x1, y1 in boxes:
             x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
             if x1 <= x0 or y1 <= y0:
@@ -213,7 +228,8 @@ class ObjectDetector(Node):
                 mask[y0:y1, x0:x1] = region
                 break
         else:
-            self._publish_debug(rgb, boxes[0], query, ok=False)
+            if boxes:
+                self._publish_debug(rgb, boxes[0], query, ok=False)
             res.message = f"No valid box for '{query}' passed colour and bounds checks"
             return res
 
@@ -288,9 +304,14 @@ class ObjectDetector(Node):
         return cam @ r.T + np.array([tr.x, tr.y, tr.z]), None
 
     def _validated_box(self, query, points):
-        # The fixed scene has a 50 mm red cube on the floor or the 20 mm pad.
+        if query == "yellow cylinder":
+            pose, size = self._fit_box(points)
+            if not (.040 <= size.x <= .065 and .040 <= size.y <= .065 and .070 <= size.z <= .090):
+                raise ValueError("Depth does not match the upright yellow cylinder. Scene unchanged.")
+            return pose, size
+        # Both scene cubes have a 50 mm face.
         # Depth at the gripper edge can be much closer than the red surface.
-        if re.sub(r"[^a-z0-9]+", "_", query).strip("_") != "red_cube":
+        if re.sub(r"[^a-z0-9]+", "_", query).strip("_") not in ("red_cube", "blue_cube"):
             return self._fit_box(points)
         top = float(np.median(points[:, 2]))
         face = points[np.abs(points[:, 2] - top) <= .003]

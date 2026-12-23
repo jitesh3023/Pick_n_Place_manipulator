@@ -118,6 +118,9 @@ def call(node, service, name, request, seconds):
         f = client.call_async(request)
         rclpy.spin_until_future_complete(node,f,timeout_sec=seconds)
         if not f.done():
+            f.cancel()
+            if name in ("/get_planning_scene", "/compute_fk"):
+                raise TimeoutError(name + " timed out")
             raise SystemExit(name + " timed out. Check the simulator before retrying.")
         return f.result()
     finally:
@@ -125,6 +128,17 @@ def call(node, service, name, request, seconds):
 
 
 def state(node):
+    # Re-read all feedback so the FK and attachment checks stay current.
+    for attempt in range(2):
+        try:
+            return _read_state(node)
+        except TimeoutError as exc:
+            if attempt:
+                raise RuntimeError(f"{exc} twice. Check the simulator before continuing.") from exc
+            print(f"{exc}. Reading robot state again.")
+
+
+def _read_state(node):
     from moveit_msgs.srv import GetPlanningScene, GetPositionFK
     from moveit_msgs.msg import PlanningSceneComponents as C
     from sensor_msgs.msg import JointState
@@ -145,7 +159,7 @@ def state(node):
     p = fk.pose_stamped[0].pose.position
     req = GetPlanningScene.Request()
     req.components.components = C.ROBOT_STATE_ATTACHED_OBJECTS
-    scene = call(node,GetPlanningScene,"/get_planning_scene",req,5).scene
+    scene = call(node,GetPlanningScene,"/get_planning_scene",req,10).scene
     return dict(tcp_world_m=[round(v,5) for v in (p.x,p.y,p.z)],
                 knuckle_rad=round(joints.position[joints.name.index("robotiq_85_left_knuckle_joint")],4),
                 moveit_attached=[a.object.id for a in scene.robot_state.attached_collision_objects])

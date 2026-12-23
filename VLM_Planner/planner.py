@@ -106,7 +106,27 @@ def load():
     return infer
 
 
+def bin_corner_steps(text):
+    """Match complete bin commands before the model can interpret left/right as a jog."""
+    match = re.fullmatch(
+        r"(?:please )?(?:pick (?:up )?(?:the |a )?"
+        r"(yellow cylinder|red cube|blue cube|orange sphere|orange ball|purple block) and )?"
+        r"(?:place|put|drop) it (?:anywhere )?(?:at|in|into|on) (?:the )?"
+        r"(?:(top|bottom)[ -](left|right) corner of (?:the )?)?green bin",
+        " ".join(text.lower().split()).removesuffix("."))
+    if not match:
+        return None
+    obj, vertical, horizontal = match.groups()
+    steps = [{"tool": "hold", "object": obj}] if obj else []
+    target = f"{vertical} {horizontal} corner of the green bin" if vertical else "green bin"
+    steps.append({"tool": "place", "target": target})
+    return steps
+
+
 def turn(node, chat, prompt, mode, infer, results):
+    # The default scene has one magenta cuboid, named purple_block.
+    prompt = re.sub(r"\b(?:pink|purple|magenta)\s+(?:block|cuboid)\b",
+                    "purple block", prompt, flags=re.I)
     if prompt.lower().split(maxsplit=1)[0] == "graspgenx":
         execute = mode == "execute"
         if execute:
@@ -119,6 +139,7 @@ def turn(node, chat, prompt, mode, infer, results):
                 raise ValueError("Cancelled GraspGenX execution.")
         from conversation import call
         from ur5e_robotiq_pick_place.srv import PickPlace
+        prompt = re.sub(r"\banywhere (?=in(?:to)? (?:the )?green bin[.]?$)", "", prompt, flags=re.I)
         reply = call(node, PickPlace, "/pick_place",
                      PickPlace.Request(instruction=prompt, plan_only=not execute), 900)
         if not reply.success:
@@ -152,7 +173,12 @@ def turn(node, chat, prompt, mode, infer, results):
         results.append({"pending":text, "question":str(exc)})
         print(exc)
         return
-    if direct:
+    corner = bin_corner_steps(text)
+    if corner:
+        steps = corner
+    elif re.fullmatch(r"(?:place|drop) (?:it|the (?:held|holded) (?:item|object|cube)) (?:in|into) (?:the )?green bin[.]?", text.strip().lower()):
+        steps = [{"tool": "place", "target": "green bin"}]
+    elif direct:
         steps = [{"tool":"move","direction":direct[0],"mm":round(direct[1]*1000,6)}]
     else:
         raw = infer(frame(node), chat.request(prompt, state(node), mode))

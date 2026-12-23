@@ -1,5 +1,6 @@
 """Read-only grasp screening in an isolated MoveIt scene."""
 from collections import Counter
+from time import monotonic
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -46,6 +47,8 @@ class Validator:
         self.executor.spin_until_future_complete(future, timeout_sec=3.)
         if not future.done():
             future.cancel()
+            if client is self.ik:
+                raise TimeoutError("IK service timed out")
             raise RuntimeError(f'{client.srv_name} timed out')
         return future.result()
 
@@ -85,7 +88,7 @@ class Validator:
         values = dict(zip(joints.name, joints.position))
         return np.array([values[name] for name in self.names])
 
-    def check(self, pose):
+    def check(self, pose, deadline):
         req = GetPositionIK.Request()
         ik = req.ik_request
         ik.group_name, ik.ik_link_name = GROUP, TCP
@@ -108,7 +111,13 @@ class Validator:
             xyz = pose[:3, 3] + offset * pose[:3, 2]
             target.position.x, target.position.y, target.position.z = xyz.tolist()
             ik.robot_state.joint_state.position = seed.tolist()
-            result = self.call(self.ik, req)
+            if monotonic() >= deadline:
+                return 'screening deadline'
+            try:
+                result = self.call(self.ik, req)
+            except TimeoutError:
+                # Discard the entire pose even if earlier waypoints passed.
+                return 'IK timeout'
             if result.error_code.val != 1:
                 return 'IK'
             joints = self.positions(result.solution.joint_state)
@@ -130,11 +139,14 @@ class Validator:
             clearance = min(clearance, res.distance)
         return travel, clearance
 
-    def rank(self, candidates):
+    def rank(self, candidates, deadline):
         self.prepare()
         accepted, rejected = [], Counter()
         for pose, score in candidates:
-            result = self.check(pose)
+            if monotonic() >= deadline:
+                self.node.get_logger().warning("Screening budget reached, returning completed grasps")
+                break
+            result = self.check(pose, deadline)
             if isinstance(result, str):
                 rejected[result] += 1
                 continue

@@ -15,6 +15,7 @@ from sensor_msgs_py.point_cloud2 import read_points_numpy
 from visualization_msgs.msg import Marker, MarkerArray
 
 from grasp_validation import Validator
+from sphere_grasp import ball_center, center_ball_grasps
 
 LAYERS = ("grasp_candidates", "grasp_candidates_valid", "grasp_selected")
 GRIPPER = "robotiq_2f_85"
@@ -99,6 +100,9 @@ class GraspPreview(Node):
 
     @torch.inference_mode()
     def on_cloud(self, msg):
+        # Leave room for an in-flight service call and publication before
+        # the task node stops waiting for this cloud at 40 seconds.
+        deadline = time.monotonic() + 30.
         self.clear()
         try:
             xyz = read_points_numpy(msg, field_names=["x","y","z"]).reshape(-1,3)
@@ -106,8 +110,16 @@ class GraspPreview(Node):
             if msg.header.frame_id != "world" or len(xyz) < 50:
                 raise ValueError("Expected at least 50 finite points in world")
             poses, scores, _, _ = self.predict(
-                xyz, self.sampler, planner="diffusion", num_grasps=64, topk_num_grasps=48)
+                xyz, self.sampler, planner="diffusion", num_grasps=256, topk_num_grasps=256)
+            center = ball_center(xyz)
+            if center is not None:
+                self.get_logger().info(f"Centering sphere grasps at {center.tolist()}")
+                poses = center_ball_grasps(poses, center)
+            # The approach axis is local +Z in world coordinates. Give
+            # overhead poses first access to the bounded IK screening budget.
             candidates = list(ranked(poses, scores, limit=len(scores)))
+            candidates.sort(key=lambda item: item[0][2, 2] > -.85)
+            candidates = candidates[:48]
             if not candidates:
                 raise ValueError("No finite candidates")
 
@@ -119,7 +131,7 @@ class GraspPreview(Node):
             self.latest = {LAYERS[0]: outlines(LAYERS[0], candidates)}
             self.expires = time.monotonic() + 60
             self.refresh()
-            valid = self.validator.rank(candidates)
+            valid = self.validator.rank(candidates, deadline)
             # Empty array means screening completed without a selection.
             tcp = PoseArray(header=msg.header)
             if valid:

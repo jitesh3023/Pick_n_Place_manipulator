@@ -8,11 +8,14 @@ Service: /pick_place (ur5e_robotiq_pick_place/srv/PickPlace)
 Two ROS client libraries live in this process: rclpy for the service and the
 /detect_object + /get_planning_scene calls, and MTC's own rclcpp binding for planning.
 """
+import numpy as np
+from sensor_msgs_py.point_cloud2 import read_points_numpy
 import copy
 import math
 import re
 import sys
 import threading
+import time
 from collections import deque
 from moveit_msgs.msg import CollisionObject
 from shape_msgs.msg import SolidPrimitive
@@ -28,6 +31,10 @@ from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import PointCloud2
+from std_srvs.srv import Empty
 
 from ur5e_robotiq_pick_place.srv import PickPlace
 from ur5e_robotiq_perception.srv import DetectObject
@@ -43,16 +50,87 @@ OCTOMAP = "<octomap>"
 # bin through the rim for its walls and contents, including previous drops.
 BIN_NAMES = {"bin", "box", "container", "box container", "green bin", "green box",
              "green container", "green box container", "green pad"}
-BIN_X, BIN_Y, BIN_HEIGHT = .50, .355, .095
+BIN_X, BIN_Y, BIN_HEIGHT = .55, .37, .095
+BIN_WIDTH, BIN_DEPTH, WALL = .34, .24, .01
+HX, HY = BIN_WIDTH / 2 - WALL, BIN_DEPTH / 2 - WALL
+GRID = .005
+SLOT_X, SLOT_Y = HX - .055, HY - .055
 DROP_GAP = .04
+# In the fixed overhead camera, left is -X and top is +Y. Keep drop
+# centers 55 mm inside the walls of the 320 x 220 mm opening.
+BIN_TARGETS = dict.fromkeys(BIN_NAMES, (BIN_X, BIN_Y))
+for vertical, dy in (("top", SLOT_Y), ("bottom", -SLOT_Y)):
+    for horizontal, dx in (("left", -SLOT_X), ("right", SLOT_X)):
+        for separator in (" ", "-"):
+            for article in ("the ", ""):
+                name = f"{vertical}{separator}{horizontal} corner of {article}green bin"
+                BIN_TARGETS[name] = (BIN_X + dx, BIN_Y + dy)
 
 
-def bin_obstacle():
+def free_bin_targets(points, target, footprint, obj_id):
+    """Find a visible patch of the bin floor in world coordinates."""
+    sx, sy = footprint
+    if not all(math.isfinite(d) and d > 0 for d in footprint):
+        raise ValueError("Invalid object footprint")
+    # A circumscribed disk covers any yaw. Leave 6 mm beyond the footprint.
+    diameter = max(sx, sy) if obj_id in ("yellow_cylinder", "orange_sphere", "orange_ball") else math.hypot(sx, sy)
+    radius = diameter / 2 + .006
+    # Rectangular blocks use the commanded world-axis orientation below.
+    rectangular = obj_id == "purple_block"
+    rx, ry = (sx / 2 + .006, sy / 2 + .006) if rectangular else (radius, radius)
+    local = points - [BIN_X, BIN_Y, 0.]
+    local = local[(abs(local[:, 0]) < HX) & (abs(local[:, 1]) < HY)]
+    floor = local[abs(local[:, 2] - .010) < .003]
+    # Missing floor data counts as occupied, including camera occlusions.
+    grid = np.histogram2d(floor[:, 0], floor[:, 1], bins=(round(2*HX/GRID), round(2*HY/GRID)),
+                          range=((-HX, HX), (-HY, HY)))[0]
+    blocked = (np.argwhere(grid == 0) + .5) * GRID - [HX, HY]
+    contents = local[(local[:, 2] > .016) & (local[:, 2] < .25)]
+    obstacles = np.vstack((blocked, contents[:, :2]))
+    height = max(BIN_HEIGHT, float(contents[:, 2].max()) if len(contents) else 0.)
+    options = []
+    for x in range(-round(HX/GRID), round(HX/GRID)+1):
+        for y in range(-round(HY/GRID), round(HY/GRID)+1):
+            dx, dy = x * GRID, y * GRID
+            if HX - abs(dx) < rx or HY - abs(dy) < ry:
+                continue
+            if target not in BIN_NAMES:
+                tx, ty = BIN_TARGETS[target]
+                if dx * (tx - BIN_X) <= 0 or dy * (ty - BIN_Y) <= 0:
+                    continue
+            ox, oy = obstacles[:, 0] - dx, obstacles[:, 1] - dy
+            if rectangular:
+                distance = np.maximum(abs(ox) - rx, abs(oy) - ry).min(initial=1.)
+            else:
+                distance = np.hypot(ox, oy).min(initial=1.) - radius
+            if distance < .0035:
+                continue
+            # Prefer well separated corner slots, then nearby clear locations.
+            slot = math.hypot(abs(dx) - SLOT_X, abs(dy) - SLOT_Y)
+            options.append((slot, -distance, dx, dy))
+    if not options:
+        raise ValueError(f"No visible free floor space for this object in {target}. Check the bin and camera.")
+    # Keep distinct regions so a failed connection doesn't just move 5 mm.
+    targets = []
+    for _, _, dx, dy in sorted(options):
+        point = (BIN_X + dx, BIN_Y + dy, height)
+        if all(math.dist(point, other) >= .05 for other in targets):
+            targets.append(point)
+            if len(targets) == 4:
+                break
+    return targets
+
+
+def free_bin_target(points, target, footprint, obj_id):
+    return free_bin_targets(points, target, footprint, obj_id)[0]
+
+
+def bin_obstacle(height=BIN_HEIGHT):
     box = CollisionObject(id="green_bin")
     box.header.frame_id = "world"
     box.pose.position.x, box.pose.position.y = BIN_X, BIN_Y
-    box.pose.position.z = BIN_HEIGHT / 2
-    box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[.24, .21, BIN_HEIGHT])]
+    box.pose.position.z = height / 2
+    box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[BIN_WIDTH, BIN_DEPTH, height])]
     box.primitive_poses = [PoseStamped().pose]
     return box
 
@@ -93,6 +171,8 @@ class PickPlaceNode(Node):
         self.task = None  # keep the last task alive so RViz can still show it
 
         io = ReentrantCallbackGroup()
+        self.io = io
+        self.clear_map = self.create_client(Empty, "/clear_octomap", callback_group=io)
         self.received = threading.Condition()
         self.selections = deque(maxlen=8)
         self.create_subscription(PoseArray, "/grasp_selected_tcp", self._selected, 8, callback_group=io)
@@ -126,10 +206,10 @@ class PickPlaceNode(Node):
     def _support(self, query):
         # A plane has no detector box. Use the original scene's floor drop point.
         surface = query.strip().removeprefix("the ")
-        if surface in BIN_NAMES:
+        if surface in BIN_TARGETS:
             pose = PoseStamped()
             pose.header.frame_id = "world"
-            pose.pose.position.x, pose.pose.position.y = BIN_X, BIN_Y
+            pose.pose.position.x, pose.pose.position.y = BIN_TARGETS[surface]
             pose.pose.position.z = BIN_HEIGHT + DROP_GAP
             return ("green_bin", pose, (0., 0., 0.)), ""
         on_table = surface in ("table", "tabletop", "table top", "workbench")
@@ -213,11 +293,43 @@ class PickPlaceNode(Node):
                 candidates.append(PoseStamped(header=selection.header, pose=pose))
         return candidates
 
+    def _refresh_grasp_map(self, held, joints):
+        # A held-object preview uses a hypothetical hand. Leave the live map alone.
+        if (not self.use_detection or not self.get_parameter("use_sim_time").value
+                or held or not abs(joints.get("robotiq_85_left_knuckle_joint", math.inf)) < .02):
+            return
+        fresh = threading.Event()
+        cutoff = None
+
+        def on_cloud(cloud):
+            if (cutoff is not None and cloud.width and cloud.height and cloud.data
+                    and Time.from_msg(cloud.header.stamp).nanoseconds > cutoff):
+                fresh.set()
+
+        sub = self.create_subscription(PointCloud2, "/camera/depth_pcl_filtered", on_cloud,
+                                       qos_profile_sensor_data, callback_group=self.io)
+        try:
+            reply, err = self._call(self.clear_map, Empty.Request(), 5.)
+            if reply is None:
+                raise RuntimeError(err)
+            cutoff = self.get_clock().now().nanoseconds
+            if not fresh.wait(12.):
+                raise RuntimeError("No fresh filtered depth after OctoMap reset. Check Isaac playback.")
+        finally:
+            self.destroy_subscription(sub)
+        req = GetPlanningScene.Request()
+        req.components.components = PlanningSceneComponents.OCTOMAP
+        snapshot, err = self._call(self.scene_client, req, 5.)
+        if snapshot is None or not snapshot.scene.world.octomap.octomap.data:
+            raise RuntimeError(err or "MoveIt OctoMap still empty after depth update.")
+        self.get_logger().info("GraspGenX: refreshed OctoMap and verified fresh depth")
+
     def _learned(self, obj, target, plan_only):
         held, joints = self._learned_hand(plan_only)
         clearance_goal = self._clearance_goal(joints)
         if obj == target or slug(obj) in held or slug(target) in held:
             return False, "Choose distinct objects on the table."
+        self._refresh_grasp_map(held, joints)
         table = CollisionObject(id="preview_table")
         table.header.frame_id = "world"
         table.pose.position.x = .44
@@ -232,7 +344,7 @@ class PickPlaceNode(Node):
                     timeout=40.)
 
         for query in (target, obj):
-            if query == target and target in BIN_NAMES | {"table", "tabletop", "workbench"}:
+            if query == target and target in BIN_TARGETS.keys() | {"table", "tabletop", "workbench"}:
                 (_, place, _), _ = self._support(target)
                 place.pose.position.z += self.place_clearance
                 continue
@@ -271,7 +383,7 @@ class PickPlaceNode(Node):
             label += f" (hypothetical empty hand, excluded {held})"
         self.get_logger().info(label)
         ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal),
-                                 bin_drop=target in BIN_NAMES)
+                                 destination=target, footprint=(size.x, size.y))
         return ok, f"{label}: {msg}"
 
     # ---------- service ----------
@@ -322,6 +434,8 @@ class PickPlaceNode(Node):
             place_x, place_y = target_pose.pose.position.x, target_pose.pose.position.y
             target_desc = f"'{target_text}' at ({place_x:.2f}, {place_y:.2f}), top z={surface_z:.3f}"
 
+        if target_text in BIN_TARGETS:
+            target_desc = target_text
         place_pose = copy.deepcopy(obj_pose)
         place_pose.pose.position.x = place_x
         place_pose.pose.position.y = place_y
@@ -329,7 +443,7 @@ class PickPlaceNode(Node):
 
         try:
             ok, msg = self._run_task(obj_id, obj_size[2], place_pose, plan_only=req.plan_only,
-                                     bin_drop=target_text in BIN_NAMES)
+                                     destination=target_text, footprint=obj_size[:2])
         except Exception as e:  # noqa: BLE001 - never leave the service caller hanging
             self.get_logger().error(f"task failed: {e!r}")
             ok, msg = False, f"error: {e}"
@@ -357,9 +471,11 @@ class PickPlaceNode(Node):
                 return False, err
             _, pose, size = target
             pose.pose.position.z += (size[2] + height) / 2 + self.place_clearance
-            ok, message = self._run_task(obj.id, height, pose, plan_only, op, bin_drop=query in BIN_NAMES)
+            ok, message = self._run_task(obj.id, height, pose, plan_only, op, destination=query, footprint=obj.primitives[0].dimensions[:2])
+            if query in BIN_TARGETS:
+                return ok, message
             pos = pose.pose.position
-            return ok, f"{query} centre target ({pos.x:.3f}, {pos.y:.3f}, {pos.z:.3f}) m: {message}"
+            return ok, f"{query} release target ({pos.x:.3f}, {pos.y:.3f}, {pos.z:.3f}) m: {message}"
         if attached:
             return False, "Object attached. Place it first."
         if op in ("open", "close", "home") and not query:
@@ -373,13 +489,90 @@ class PickPlaceNode(Node):
         return False, "Unknown skill"
 
     # ---------- MTC ----------
-    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None, bin_drop=False):
+    def _bin_points(self):
+        # The fixed Isaac overhead camera has translation (.5, 0, 1.5)
+        # and a 180 degree rotation around X relative to world.
+        ready = threading.Event()
+        frames = []
+        start = self.get_clock().now().nanoseconds
+
+        def receive(msg):
+            if (not frames and msg.header.frame_id == "scene_camera_optical"
+                    and Time.from_msg(msg.header.stamp).nanoseconds > start):
+                frames.append(msg)
+                ready.set()
+
+        sub = self.create_subscription(PointCloud2, "/camera/depth_pcl", receive,
+                                       qos_profile_sensor_data, callback_group=self.io)
+        try:
+            if not ready.wait(10.):
+                raise ValueError("No fresh overhead depth cloud to check the bin.")
+            xyz = read_points_numpy(frames[0], field_names=["x", "y", "z"]).reshape(-1, 3)
+            return xyz * [1., -1., -1.] + [.5, 0., 1.5]
+        finally:
+            self.destroy_subscription(sub)
+
+    def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
+                  destination=None, footprint=None):
+        bin_drop = destination in BIN_TARGETS
+        height = BIN_HEIGHT
+        note = ""
+        if bin_drop and self.use_detection:
+            try:
+                points = self._bin_points()
+                if obj_id == "purple_block":
+                    # Keep the measured local axes paired with their lengths.
+                    # A half turn by GeneratePlacePose preserves the footprint.
+                    for quarter_turn in (False, True):
+                        dimensions = footprint[::-1] if quarter_turn else footprint
+                        try:
+                            targets = free_bin_targets(points, destination, dimensions, obj_id)
+                        except ValueError:
+                            if quarter_turn:
+                                raise
+                            continue
+                        angle = math.pi / 4 if quarter_turn else 0.
+                        q = place_pose.pose.orientation
+                        q.x, q.y, q.z, q.w = 0., 0., math.sin(angle), math.cos(angle)
+                        break
+                else:
+                    targets = free_bin_targets(points, destination, footprint, obj_id)
+            except ValueError as exc:
+                return False, str(exc)
+        else:
+            targets = [None]
+
+        deadline = time.monotonic() + self.planning_timeout
+        for target in targets:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pose = copy.deepcopy(place_pose)
+            if target is not None:
+                x, y, height = target
+                pos = pose.pose.position
+                pos.x, pos.y = x, y
+                pos.z += height - BIN_HEIGHT
+                note = f"Free drop point ({x:.3f}, {y:.3f}, {pos.z:.3f}) m. "
+                self.get_logger().info(note)
+            # Only a planning failure returns None. Never retry execution,
+            # even if the controller timed out or returned an error.
+            result = self._plan_task(obj_id, obj_height, pose, plan_only, op, learned,
+                                     bin_drop, height, remaining)
+            if result is not None:
+                ok, message = result
+                return ok, note + message
+        return False, (f"no complete plan returned (planning budget {self.planning_timeout:g}s). "
+                       "No movement requested. Check /tmp/pick-task.log for rejected paths.")
+
+    def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,
+                   bin_height, remaining):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
         task = core.Task()
         task.name = f"pick {obj_id}"
-        task.properties["timeout"] = self.planning_timeout
+        task.properties["timeout"] = remaining
         task.loadRobotModel(self.mtc_node)
 
         pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
@@ -436,13 +629,10 @@ class PickPlaceNode(Node):
             return stage
 
         current = stages.CurrentState("current")
-        if op == "place":
-            place_gen = stages.GeneratePlacePose("generate place pose")
-            place_gen.setMonitoredStage(current)
         task.add(current)
         if self.use_detection or bin_drop:
             reserve = stages.ModifyPlanningScene("protect bin and contents")
-            reserve.addObject(bin_obstacle())
+            reserve.addObject(bin_obstacle(bin_height))
             task.add(reserve)
         if learned:
             candidates, boxes, held, clearance_goal = learned
@@ -466,6 +656,11 @@ class PickPlaceNode(Node):
             # Only the hand and the object may touch them; the arm links keep avoiding them.
             allow = stages.ModifyPlanningScene("allow hand/object vs octomap")
             allow.allowCollisions(OCTOMAP, self.hand_links + [obj_id], True)
+            if op == "place":
+                # Connect needs matching scenes on both sides. Generate the
+                # release from the updated bin height and collision rules.
+                place_gen = stages.GeneratePlacePose("generate place pose")
+                place_gen.setMonitoredStage(allow)
             task.add(allow)
 
         if op in ("hold", "transfer"):
@@ -534,7 +729,7 @@ class PickPlaceNode(Node):
         if op in ("place", "transfer"):
             connection = connect("move to place")
             if op == "place":
-                connection.timeout = min(self.place_connect_timeout, self.planning_timeout)
+                connection.timeout = min(self.place_connect_timeout, remaining)
             task.add(connection)
 
             place = core.SerialContainer("place object")
@@ -581,8 +776,7 @@ class PickPlaceNode(Node):
         except Exception as e:  # noqa: BLE001 - MTC raises InitStageError with useful text
             return False, f"task setup failed: {e}"
         if not planned or not task.solutions:
-            return False, (f"no complete plan returned (planning budget {self.planning_timeout:g}s). "
-                           "No movement requested. Check /tmp/pick-task.log for rejected paths.")
+            return None
         solution = task.solutions[0]
         task.publish(solution)
         if plan_only:

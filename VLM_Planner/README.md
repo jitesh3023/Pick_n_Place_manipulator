@@ -41,7 +41,7 @@ I check the last 6 cm of approach and the same path back with the fingers open. 
 preview> graspgenx pick the blue cube and place it on the table
 ```
 
-For the default Isaac scene, I use `in the green bin`, `into the box` or `in the container`. The old `green pad` target also maps to the bin. The bin is fixed at (0.50, 0.355) m with a 22 × 19 cm opening. MoveIt reserves its volume up to the 9.5 cm rim. The object bottom starts about 4.5 cm above the rim at release. Isaac simulates the fall. I check the camera before another drop because the planner does not track fill level or objects sticking out above the rim.
+For the default Isaac scene, I use `in the green bin`, `into the box` or `in the container`. The old `green pad` target also maps to the bin. The bin is fixed at (0.55, 0.37) m with a 32 × 22 cm opening, 1 cm walls and a 9.5 cm rim. The task uses a fresh overhead depth cloud before each bin placement and reserves the bin up to the higher of the rim and visible contents. It releases the object about 4.5 cm above this height. Check the camera after each drop because objects may roll or bounce.
 
 The table uses the configured drop point. I use the `graspgenx` prefix to request a new detection and a complete MTC plan. I give MTC up to six screened poses from the same detection. The blue outline is the first choice. MTC can use another green pose if it finds a complete path. I include a move through home before approaching the object. If no pose passes, I try up to two more fresh object detections. I stop after three empty results. I never retry motion automatically. Ordinary pick commands still use the classical grasp generator.
 
@@ -54,3 +54,15 @@ Execute this step in Isaac Sim? [y/N]
 ```
 
 I enter `y` to authorize the entire simulated pick and place. This runs a fresh detection and plan, so the pose can change from the preview. I check the lift and final placement on `/camera/rgb` because a completed trajectory alone cannot tell me whether the cube moved.
+
+### Fresh depth before GraspGenX planning
+
+With an open, empty hand in Isaac Sim, the task service clears the OctoMap once per GraspGenX request. It waits up to 12 seconds for a newer filtered depth cloud and checks that MoveIt has map data before detection. A preview with an attached object leaves the live map alone. Execution runs these checks after confirmation and plans again.
+
+For tabletop objects the grasp node requests 256 proposals and screens up to 48 distinct candidates, prioritizing approaches within about 32 degrees of vertical from above. The same collision and IK checks apply. A failed batch can trigger another detection, up to three in total. No motion is automatically retried.
+
+### Automatic bin placement and corners
+
+Use `pick the yellow cylinder and place it anywhere in the green bin` or simply `place it in the green bin` when holding it. In the default Isaac scene, the planner selects a visible floor patch that fits the object's footprint. It treats occluded floor as unavailable and stops if no suitable patch is visible. It does not rearrange existing stacks.
+
+Use `pick the yellow cylinder and place it at top left corner of the green bin` or, when already holding an object, `place it in the top left corner of the green bin`. The four corners follow the default overhead camera. A named corner restricts the search to that quadrant. Use the general bin command to allow any quadrant.

@@ -161,3 +161,65 @@ class MultipleResponseTests(unittest.TestCase):
                 turn(None, Conversation(), "pick and place", "execute",
                      lambda *_: self.hold + "\n" + suffix, [])
         invoke.assert_not_called()
+
+
+class PlacementRecoveryTests(unittest.TestCase):
+    def test_state_read_retries_once(self):
+        from conversation import state
+        with patch("conversation._read_state", side_effect=[TimeoutError(), {"moveit_attached": ["blue_cube"]}]):
+            self.assertEqual(state(None)["moveit_attached"], ["blue_cube"])
+        with patch("conversation._read_state", side_effect=TimeoutError()) as read:
+            with self.assertRaises(RuntimeError):
+                state(None)
+            self.assertEqual(read.call_count, 2)
+
+    @patch("planner.invoke", return_value="planned")
+    def test_place_only_without_history(self, invoke):
+        turn(None, Conversation(), "place it in the green bin", "preview", None, [])
+        invoke.assert_called_once_with(None, {"tool": "place", "target": "green bin"}, False, None)
+
+    @patch("planner.state", return_value={"moveit_attached": ["blue_cube"]})
+    @patch("builtins.input", return_value="n")
+    @patch("planner.invoke")
+    def test_place_requires_confirmation(self, invoke, confirm, state):
+        with self.assertRaises(ValueError):
+            turn(None, Conversation(), "drop the held item in the green bin", "execute", None, [])
+        confirm.assert_called_once()
+        invoke.assert_not_called()
+
+
+class CornerTests(unittest.TestCase):
+    def test_corner_route(self):
+        from planner import bin_corner_steps
+        prompt = "pick the yellow cylinder and place it at top left corner of the green bin"
+        self.assertEqual(bin_corner_steps(prompt), [
+            {"tool": "hold", "object": "yellow cylinder"},
+            {"tool": "place", "target": "top left corner of the green bin"}])
+        self.assertIsNone(bin_corner_steps("do not " + prompt))
+        self.assertIsNone(bin_corner_steps(prompt + " and move left"))
+
+    @patch("planner.state", return_value={"moveit_attached": []})
+    @patch("builtins.input", return_value="n")
+    @patch("planner.invoke")
+    def test_corner_cancel(self, invoke, confirm, state):
+        with self.assertRaises(ValueError):
+            turn(None, Conversation(), "pick the yellow cylinder and place it at top left corner of the green bin",
+                 "execute", None, [])
+        confirm.assert_called_once()
+        invoke.assert_not_called()
+
+    def test_automatic_bin_route(self):
+        from planner import bin_corner_steps
+        for word in ("", "anywhere "):
+            steps = bin_corner_steps(f"pick the yellow cylinder and place it {word}in the green bin")
+            self.assertEqual(steps, [{"tool":"hold","object":"yellow cylinder"},
+                                     {"tool":"place","target":"green bin"}])
+
+
+class CuboidTests(unittest.TestCase):
+    @patch("planner.invoke", return_value="planned")
+    def test_pink_cuboid(self, invoke):
+        turn(None, Conversation(), "pick the pink cuboid and place it in green bin",
+             "preview", None, [])
+        invoke.assert_called_once_with(None, {"tool": "hold", "object": "purple block"},
+                                       False, {"tool": "place", "target": "green bin"})
