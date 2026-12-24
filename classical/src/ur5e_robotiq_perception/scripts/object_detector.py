@@ -167,6 +167,12 @@ class ObjectDetector(Node):
 
     async def _on_detect(self, req, res):
         query = req.query.strip().lower()
+        inventory = query.startswith("inventory:")
+        if inventory:
+            if not req.dry_run:
+                res.message = "Inventory requires dry_run."
+                return res
+            query = query.removeprefix("inventory:").strip()
         in_bin = query.endswith(" from the green bin")
         if in_bin:
             query = query.removesuffix(" from the green bin")
@@ -253,11 +259,17 @@ class ObjectDetector(Node):
         if err:
             res.message = err
             return res
+        if inventory and len(points):
+            # Select the support before fitting the object, including spheres.
+            x, y = np.median(points[:, :2], axis=0)
+            in_bin = abs(x - .55) < .16 and abs(y - .37) < .11
         if in_bin:
             if self.target_frame != "world":
                 res.message = "Bin retrieval requires world coordinates."
                 return res
-            points = points[(abs(points[:, 0] - .55) < .159) & (abs(points[:, 1] - .37) < .109)]
+            # Inventory needs the full footprint to flag objects across the rim.
+            if not inventory:
+                points = points[(abs(points[:, 0] - .55) < .159) & (abs(points[:, 1] - .37) < .109)]
         support = .010 if in_bin else self.support_z
         points = points[points[:, 2] > support + self.min_height]
         if len(points) < self.min_points:
@@ -280,6 +292,11 @@ class ObjectDetector(Node):
         res.pose.pose = pose
         res.size = size
         res.object_id = re.sub(r"[^a-z0-9]+", "_", query).strip("_")
+        if inventory:
+            # Publishing the object cloud would trigger GraspGenX.
+            res.success = True
+            res.message = "inventory"
+            return res
         mask_msg = self.bridge.cv2_to_imgmsg(mask.astype(np.uint8) * 255, "mono8")
         mask_msg.header = rgb_msg.header
         self.mask_pub.publish(mask_msg)

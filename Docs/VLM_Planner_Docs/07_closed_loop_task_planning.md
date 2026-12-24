@@ -12,7 +12,7 @@ flowchart TD
     F --> G["Isaac Sim executes the motion"]
     G --> H["Planner reports robot state and camera observations"]
     H --> I["Planner waits for another command"]
-    I -.-> J{"Human checks the scene. Is the task complete?"}
+    I --> J{"Human checks the scene. Is the task complete?"}
     J -.->|No| A
     J -->|Yes| K["Done"]
 ```
@@ -83,3 +83,112 @@ In [planner.py](../../VLM_Planner/planner.py), `GOAL_RULES` tells Qwen3-VL-8B wh
 | `transfer_all` | Accept only table → green bin or green bin → table. Print the goal and return to preview, even if the request came from `execute>`. |
 | `clarify` or invalid output | Stop and ask for a clearer request. Subsets and exclusions are outside Step 1. |
 
+## Step 2 — Scan Inventory:- Where are the objects?
+
+**Read-only inventory.** Step 1 tells me what I want to move. Step 2 checks where the five known objects are before any decision about what to pick.
+
+I restarted the vision service after changing the detector, then opened a fresh session with `bash VLM_Planner/plan.sh`. I tried both directions in the same session.
+
+```text
+preview> empty the table into the bin
+```
+
+After printing the goal, the planner showed
+
+```text
+Scanning the five scene objects...
+table (5): red cube, blue cube, yellow cylinder, orange sphere, pink cuboid
+green bin (0): —
+unknown (0): —
+```
+
+I then tried `empty the bin`. The goal reversed and the inventory stayed the same. Both scans observed the same scene without moving anything.
+
+### How the scan works
+
+1. [planner.py](../../VLM_Planner/planner.py) passes a validated transfer goal to the inventory preview. Single commands still follow their existing path.
+2. [inventory.py](../../VLM_Planner/inventory.py) checks for an open, empty gripper and a live depth frame. It sends one dry-run detection request per known object. The detector calls the pink cuboid `purple block`.
+3. [object_detector.py](../../classical/src/ur5e_robotiq_perception/scripts/object_detector.py) recognizes the internal `inventory:` prefix. It fits each object using the tabletop or the 10 mm raised bin floor. It returns the pose and size before publishing a grasp cloud or updating MoveIt.
+4. Python checks the detection timestamp, identity and world frame. It uses the rotated footprint to classify each object. A missed detection, a footprint across the rim or an implausible pose goes into `unknown`.
+
+
+## Step 2A — Let the camera suggest the inventory
+
+I removed the list of five names from [inventory.py](../../VLM_Planner/inventory.py). The bin dimensions and table bounds still describe this Isaac scene. Object names now come from the current RGB view.
+
+### Hybrid discovery plan
+
+```mermaid
+flowchart TD
+    A["Observe the workspace with the RGB-D camera"] --> B["2A · RGB image"]
+    B --> C["Qwen proposes descriptions of visible movable objects"]
+    C --> D["Grounding DINO and SAM locate each description"]
+    D --> E["Project masked depth into world coordinates"]
+    A --> G["2B · Depth in world coordinates"]
+    G --> H["Filter supports, walls and likely robot geometry"]
+    H --> I["Cluster the remaining points into possible objects"]
+    E --> J["2C · Match detector boxes to clusters by footprint and height"]
+    I --> J
+    J --> K["Keep matched objects and flag uncertain matches"]
+    J --> L["Keep unmatched clusters as unnamed objects"]
+    K --> M["Combined inventory"]
+    L --> M
+    M -.-> N["Step 3 · Select the next object"]
+```
+
+Solid arrows show the current read-only path. Dashed arrows show planned work. The depth used in 2A checks a proposed label. Step 2B looks independently for surface clusters, including ones Qwen may have missed.
+
+## Step 2B — What can depth find on its own?
+
+I ran `bash VLM_Planner/plan.sh` and entered `empty the table into the bin` in preview. [planner.py](../../VLM_Planner/planner.py) now prints the depth results before asking Qwen for labels.
+
+```text
+Independent depth candidates (5)
+  D1 table  xy=(0.299, -0.323)  top=0.045 m
+  D2 table  xy=(0.309, 0.290)  top=0.050 m
+  D3 table  xy=(0.499, -0.198)  top=0.050 m
+  D4 table  xy=(0.637, -0.298)  top=0.061 m
+  D5 table  xy=(0.673, 0.077)  top=0.079 m
+```
+
+In the same run six Qwen descriptions were located on the table. Two mentioned yellow. The detector could also leave a description unresolved, as it did for “black rectangular block”. The numbers count different things. Each D number identifies a visible cluster for this scan only. Each label is a description that may refer to the same object as another label.
+
+### How the scan works
+
+1. [depth_inventory.py](../../VLM_Planner/depth_inventory.py) reads the raw `/camera/depth_pcl` cloud. It uses the fixed Isaac camera pose to convert points into world metres. It uses no RGB labels.
+2. Keep points more than 10 mm above the table or bin floor and exclude the bin walls with a 3 mm margin.
+3. Group touching 5 mm cells in three dimensions. An earlier XY-only test merged a small part near the arm with the arm itself. Their different heights separated them in 3D.
+4. Keep groups of at least 40 points, with horizontal spans of 12–160 mm and tops no higher than 150 mm in world coordinates. Print the midpoint of the visible XY bounds and the highest observed Z.
+
+These thresholds suit the current small parts. They can miss thin or large objects, admit part of the robot or merge touching items. A hidden surface contributes no depth points. An empty scan cannot establish that the task is complete.
+
+[The depth tests](../../VLM_Planner/test_depth_inventory.py) cover separate regions, the elevated arm, background, noise and empty input. All 58 planner tests passed. The live scan used a populated table and an empty bin. The occupied bin was tested with synthetic points.
+
+## Step 2C — One row per depth cluster
+
+When Qwen called the same item “yellow sphere” and “yellow circular object”, I wanted to know whether the two detections landed in the same place. I kept both descriptions so I could see the disagreement without counting the item twice.
+
+[planner.py](../../VLM_Planner/planner.py) now prints a combined inventory. In [inventory.py](../../VLM_Planner/inventory.py), `scan()` keeps the detector's world pose and dimensions. `fuse()` compares them with the independent depth clusters.
+
+1. Require the same location (table or green bin) and top heights within 15 mm.
+2. Compare the axis-aligned XY bounds of the rotated detector box and the cluster. Their intersection must cover at least 30% of their union.
+3. Assign the description only if exactly one cluster qualifies. Keep unmatched or ambiguous descriptions separate. Keep clusters without labels as `unnamed`.
+
+### What I verified
+
+I ran `empty the table into the bin` in preview. Qwen proposed six labels. Five matched depth clusters and “black square” remained unresolved.
+
+I then replayed the seven descriptions from an earlier run through the live detector. Both yellow descriptions matched D5.
+
+```text
+Combined inventory (5 depth candidates, labels tentative)
+  D1 table  purple rectangular block  xy=(0.299, -0.323)  top=0.045 m
+  D2 table  blue rectangular block  xy=(0.309, 0.290)  top=0.050 m
+  D3 table  red rectangular block  xy=(0.499, -0.198)  top=0.050 m
+  D4 table  orange sphere  xy=(0.637, -0.298)  top=0.061 m
+  D5 table  yellow sphere / yellow circular object  xy=(0.673, 0.077)  top=0.079 m
+Unresolved descriptions: black rectangular block (unverified detection)
+```
+The scan assumes the scene stays still across sequential observations. Two touching objects can form one cluster, and matching a label to a location cannot verify the shape. IDs apply to one scan only.
+
+**Next step — 3.** Select one candidate for the goal. Step 2C stops after displaying the inventory.

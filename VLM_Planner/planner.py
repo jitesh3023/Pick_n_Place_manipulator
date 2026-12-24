@@ -347,13 +347,19 @@ def main():
             original_mode = mode
             try:
                 goal = preview_goal(prompt, infer)
-                if goal is not None:
-                    print("Goal preview only. No motion requested.")
-                    print(json.dumps(goal, indent=2))
-                    mode = "preview"
-                    continue
                 with open("/tmp/ur5e-pick-cli.lock","a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if goal is not None:
+                        from inventory import discover, scan, show_inventory
+                        from depth_inventory import depth_scan
+                        mode = "preview"
+                        print("Goal preview only. No motion requested.")
+                        print(json.dumps(goal, indent=2))
+                        labels = discover(frame(node), infer)
+                        print("Qwen proposes:", ", ".join(labels) or "no labels")
+                        detections = scan(node, labels) if labels else []
+                        show_inventory(depth_scan(node), detections)
+                        continue
                     turn(node, chat, prompt, mode, infer, results, grasp)
             except (RuntimeError,ValueError,BlockingIOError) as exc:
                 print("Stopped:",exc)
