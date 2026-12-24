@@ -217,7 +217,7 @@ This gap is a ranking hint. It does not account for gripper orientation, arm rea
 
 ## Step 4 — Preview or execute one transfer
 
-I kept the same goal prompt. “Empty the table” now starts **one** transfer cycle. The planner returns to preview after the selected object, even if more remain. It does not yet check physical placement or repeat the goal.
+I kept the same goal prompt. “Empty the table” now starts **one** transfer cycle. The planner returns to preview after the selected object, even if more remain. Step 5 adds a placement check before returning to preview.
 
 ```mermaid
 flowchart TD
@@ -254,3 +254,41 @@ Enter or `n` cancels. Type `y` to authorize one complete pick and place. Review 
 [transfer.py](../../VLM_Planner/transfer.py) uses the selected cluster's descriptions and dimensions to resolve familiar aliases. For example, the scan's “purple rectangle” became “purple block”. A single unfamiliar description can go to the detector directly. Conflicting unresolved descriptions stop the request.
 
 The existing PickPlace service receives an internal `inventory_transfer` request including the grasp generator, destination and cluster measurements. [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) compares the detected box with the selection before planning. The XY center and top height must each agree within 15 mm, and each horizontal span within 20 mm. These tolerances can catch a moved object but cannot prove identity. An execution failure never triggers automatic resubmission.
+
+## Step 5 — Did the selected object reach its destination?
+
+The purple cuboid transfer ended with an open gripper and an empty attachment list. Those signals tell me the hand released. I still need to locate the cuboid.
+
+```mermaid
+flowchart TD
+    A["One confirmed transfer finishes"] --> B{"Gripper open and attachment list empty?"}
+    B -->|No| U["Stop and report uncertainty"]
+    B -->|Yes| C["Detect the selected object again and scan raw depth"]
+    C --> D{"Unique match at destination with consistent size and source clear?"}
+    D -->|No| U
+    D -->|Yes| E["Repeat the observation"]
+    E --> F{"Distinct timestamps and stable position?"}
+    F -->|No| U
+    F -->|Yes| G["Report verified placement and stop"]
+```
+
+### What changed
+
+[transfer.py](../../VLM_Planner/transfer.py) runs [verification.py](../../VLM_Planner/verification.py) after an executed Step 4 goal transfer. It uses the resolved object name and pre-transfer bounds because cluster IDs can change between scans. The existing RGB detector and depth fusion must agree on one cluster in the destination.
+
+Each observation checks the height above the support and the footprint diagonal against the original object, allowing 15 mm and 30 mm differences respectively. A cluster within 25 mm of the original pickup center or a pre-existing destination cluster within 25 mm of the observed center makes the result uncertain. Two depth timestamps must be at least 0.2 simulated seconds apart. The center may move at most 8 mm horizontally and the top height at most 5 mm.
+
+The fitted purple block box extended about 1.3 mm past the bin interior. Its visible depth surface ended inside the bin at a height of 55 mm, below the 95 mm rim. [inventory.py](../../VLM_Planner/inventory.py) now allows 3 mm of fitting error for below-rim boxes. A matching depth cluster inside the wall mask is still required.
+
+### How I tested it
+
+I used the original pickup bounds and the live scene after the user's transfer. I also checked a red cube that was still on the table against a green-bin destination.
+
+```text
+Placement verified: purple block at green bin, xy=(0.445, 0.428) m.
+Object observed on table, expected green bin.
+```
+
+The live checks were read-only. [Verification tests](../../VLM_Planner/test_verification.py) cover both directions, stale or moving observations, occupied locations and dimension mismatches. All 79 planner tests passed.
+
+To test the integrated path, restart `bash VLM_Planner/plan.sh`, select a generator, type `execute`, request `empty the table into the bin` and confirm one transfer. Preview and cancellation skip verification. The planner returns to preview after the check. Similar objects, occlusion or merged clusters can still make identity uncertain. Automatic repetition belongs to Step 6.

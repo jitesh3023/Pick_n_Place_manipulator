@@ -3,6 +3,7 @@ import json
 
 from conversation import call, state
 from inventory import detector_name
+from verification import verify_placement
 
 
 def transfer_query(names, bounds, source):
@@ -62,4 +63,9 @@ def transfer_one(node, choice, groups, labels, grasp, execute):
         after = state(node)
         if after["moveit_attached"] or not abs(after["knuckle_rad"]) < .02:
             raise RuntimeError("Release unconfirmed. Inspect the gripper before continuing.")
-        print("Stopped after one trajectory. Verify physical placement on /camera/rgb.")
+        print("Checking placement with fresh RGB and depth...")
+        try:
+            return verify_placement(node, name, destination, groups, index)
+        except (RuntimeError, ValueError, TimeoutError) as exc:
+            print(f"Placement unverified after execution: {exc}")
+            return False

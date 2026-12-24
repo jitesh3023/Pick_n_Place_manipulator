@@ -33,7 +33,8 @@ class TransferTests(unittest.TestCase):
     @patch("builtins.input", return_value="y")
     @patch("transfer.state", return_value={"moveit_attached": [], "knuckle_rad": .001})
     @patch("transfer.submit")
-    def test_confirmed_reverse(self, submit, state, confirm):
+    @patch("transfer.verify_placement")
+    def test_confirmed_reverse(self, verify, submit, state, confirm):
         self.choice["destination"] = "table"
         self.groups = [("green bin", [.45,.33,.03], [.545,.375,.055])]
         self.run_one(True, "graspgenx")
@@ -41,6 +42,7 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(submit.call_args.kwargs["plan_only"])
         self.assertIn("graspgenx", submit.call_args.args[1])
         self.assertEqual(state.call_count, 2)
+        verify.assert_called_once_with(None, "purple block", "table", self.groups, 0)
 
     @patch("builtins.input", return_value="y")
     @patch("transfer.state", return_value={"moveit_attached": [], "knuckle_rad": .001})

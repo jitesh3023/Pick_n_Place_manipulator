@@ -49,7 +49,7 @@ def clusters(points):
     return sorted(results, key=lambda item: (item[0], *item[1][:2]))
 
 
-def depth_scan(node):
+def depth_scan(node, *, stamped=False):
     from rclpy.qos import qos_profile_sensor_data
     from rclpy.wait_for_message import wait_for_message
     from sensor_msgs.msg import PointCloud2
@@ -64,4 +64,8 @@ def depth_scan(node):
     world = xyz * [1., -1., -1.] + [.5, 0., 1.5]
     if not np.isfinite(world).all(axis=1).any():
         raise RuntimeError("No finite overhead depth samples.")
-    return clusters(world)
+    groups = clusters(world)
+    if stamped:
+        stamp = msg.header.stamp
+        return groups, stamp.sec + stamp.nanosec / 1e9
+    return groups

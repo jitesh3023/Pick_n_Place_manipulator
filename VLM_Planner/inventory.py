@@ -57,7 +57,10 @@ def location(pose, size):
         return "unknown"
     dx, dy = abs(x - .55), abs(y - .37)
     bottom = z - size.z / 2
-    if dx + rx < .16 and dy + ry < .11 and abs(bottom - .010) < .005:
+    # Below the 95 mm rim a fitted box can include a few edge pixels.
+    # Fusion still requires a matching cluster inside the wall mask.
+    margin = .003 if z + size.z/2 < .095 else 0.
+    if dx + rx < .16 + margin and dy + ry < .11 + margin and abs(bottom - .010) < .005:
         return "green bin"
     if (dx - rx > .17 or dy - ry > .12) and abs(bottom) < .005:
         return "table"
