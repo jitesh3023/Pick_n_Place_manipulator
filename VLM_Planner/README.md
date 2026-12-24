@@ -1,6 +1,8 @@
 # VLM Planner
 
-I use `bash VLM_Planner/plan.sh` from the project root to try Qwen3-VL with the live camera and MoveIt. It starts in preview mode. I confirm each motion individually in execution mode.
+I use `bash VLM_Planner/plan.sh` from the project root to try Qwen3-VL with the live camera and MoveIt. Choose **1** or press Enter for MTC, or choose **2** for GraspGenX. The session starts in preview mode. Type `grasp` to switch without restarting. The selection applies to preview and execution.
+
+Try `pick the orange sphere and place it in the green bin` with either generator. MTC asks separately before holding and placing. GraspGenX requires a full pick and place and asks once for the whole trajectory. Use MTC for a standalone hold. Passing commands as shell arguments skips the menu and keeps MTC as the default.
 
 - [How I tested the conversational planner](../Docs/VLM_Planner_Docs/05_conversation.md)
 - [How I run Qwen and what I tested](../Docs/VLM_Planner_Docs/03_qwen.md)
@@ -43,7 +45,7 @@ preview> graspgenx pick the blue cube and place it on the table
 
 For the default Isaac scene, I use `in the green bin`, `into the box` or `in the container`. The old `green pad` target also maps to the bin. The bin is fixed at (0.55, 0.37) m with a 32 × 22 cm opening, 1 cm walls and a 9.5 cm rim. The task uses a fresh overhead depth cloud before each bin placement and reserves the bin up to the higher of the rim and visible contents. It releases the object about 4.5 cm above this height. Check the camera after each drop because objects may roll or bounce.
 
-The table uses the configured drop point. I use the `graspgenx` prefix to request a new detection and a complete MTC plan. I give MTC up to six screened poses from the same detection. The blue outline is the first choice. MTC can use another green pose if it finds a complete path. I include a move through home before approaching the object. If no pose passes, I try up to two more fresh object detections. I stop after three empty results. I never retry motion automatically. Ordinary pick commands still use the classical grasp generator.
+The table uses the configured drop point. I use the `graspgenx` prefix to request a new detection and a complete MTC plan. I give MTC up to six screened poses from the same detection. The blue outline is the first choice. MTC can use another green pose if it finds a complete path. I include a move through home before approaching the object. If no pose passes, I try up to two more fresh object detections. I stop after three empty results. I never retry motion automatically. The explicit `graspgenx` prefix also works for a single command when MTC is selected.
 
 If MoveIt reports an attachment, I exclude it in the preview scene only. For execution I start with the gripper open and empty. I switch to `execute` and type the command again.
 
@@ -66,3 +68,12 @@ For tabletop objects the grasp node requests 256 proposals and screens up to 48 
 Use `pick the yellow cylinder and place it anywhere in the green bin` or simply `place it in the green bin` when holding it. In the default Isaac scene, the planner selects a visible floor patch that fits the object's footprint. It treats occluded floor as unavailable and stops if no suitable patch is visible. It does not rearrange existing stacks.
 
 Use `pick the yellow cylinder and place it at top left corner of the green bin` or, when already holding an object, `place it in the top left corner of the green bin`. The four corners follow the default overhead camera. A named corner restricts the search to that quadrant. Use the general bin command to allow any quadrant.
+
+### Orange sphere in Isaac Sim
+
+For the 61 mm orange ball, the tabletop detector fits the center from depth.
+The gripper closes toward 0.34 rad. In interactive execution the planner checks
+the knuckle after a hold and again when you confirm placement. A reading near
+0.34 rad can indicate empty fingers even when MoveIt reports an attachment.
+Verify contact in the camera before confirming placement. The ball has its own
+friction and solver settings in the Isaac scene.

@@ -322,7 +322,7 @@ class PickPlaceNode(Node):
         snapshot, err = self._call(self.scene_client, req, 5.)
         if snapshot is None or not snapshot.scene.world.octomap.octomap.data:
             raise RuntimeError(err or "MoveIt OctoMap still empty after depth update.")
-        self.get_logger().info("GraspGenX: refreshed OctoMap and verified fresh depth")
+        self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
     def _learned(self, obj, target, plan_only):
         held, joints = self._learned_hand(plan_only)
@@ -514,6 +514,11 @@ class PickPlaceNode(Node):
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
                   destination=None, footprint=None):
+        if (op in ("hold", "transfer") and learned is None and self.use_detection
+                and self.get_parameter("use_sim_time").value):
+            # Read actual attachment and joint state even for a hypothetical preview.
+            held, joints = self._learned_hand(plan_only=True)
+            self._refresh_grasp_map(held, joints)
         bin_drop = destination in BIN_TARGETS
         height = BIN_HEIGHT
         note = ""
@@ -721,7 +726,10 @@ class PickPlaceNode(Node):
             allow_hand = stages.ModifyPlanningScene("allow hand vs object")
             allow_hand.allowCollisions(obj_id, self.hand_links, True)
             pick.add(allow_hand)
-            pick.add(gripper("close hand", "close"))
+            # A full 0.7 rad squeeze ejects the 61 mm ball from the pads.
+            goal = {"robotiq_85_left_knuckle_joint": .34} if obj_id in (
+                "orange_ball", "orange_sphere") else "close"
+            pick.add(gripper("close hand", goal))
             pick.add(attach)
             pick.add(move_relative("lift", 1.0, self.lift))
             task.add(pick)

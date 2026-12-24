@@ -10,6 +10,13 @@ from preview import MAX_MOVE_MM, AXES, CAMERA, PICK, parse
 MODEL = "Qwen/Qwen3-VL-8B-Instruct"
 REV = "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
 
+def check_sphere_grip(snapshot):
+    if {"orange_sphere", "orange_ball"}.intersection(snapshot["moveit_attached"]):
+        # The simulated sphere close command stops at .34 rad even on a miss.
+        if not .02 < snapshot["knuckle_rad"] < .33:
+            raise RuntimeError("Sphere grip unconfirmed. Check the camera before moving.")
+
+
 def validate(raw):
     data = json.loads(raw)
     if data == {"action": "pick"}:
@@ -123,10 +130,27 @@ def bin_corner_steps(text):
     return steps
 
 
-def turn(node, chat, prompt, mode, infer, results):
+def choose_grasp():
+    print("Choose grasp generator\n  1. MTC (default)\n  2. GraspGenX (full pick and place)")
+    while True:
+        choice = input("Grasp [1/2, Enter for MTC]> ").strip().lower()
+        if choice in ("", "1", "mtc"):
+            return "mtc"
+        if choice in ("2", "graspgenx"):
+            return "graspgenx"
+        if choice == "exit":
+            return None
+        print("Enter 1 or 2, or type exit.")
+
+
+def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
     # The default scene has one magenta cuboid, named purple_block.
     prompt = re.sub(r"\b(?:pink|purple|magenta)\s+(?:block|cuboid)\b",
                     "purple block", prompt, flags=re.I)
+    if grasp == "graspgenx" and re.match(r"(?:please\s+)?pick\b", prompt, re.I):
+        if not re.search(r"\b(place|put|drop|move)\s+", prompt, re.I):
+            raise ValueError("GraspGenX needs a destination. Type grasp to select MTC for a hold.")
+        prompt = "graspgenx " + prompt
     if prompt.lower().split(maxsplit=1)[0] == "graspgenx":
         execute = mode == "execute"
         if execute:
@@ -188,6 +212,8 @@ def turn(node, chat, prompt, mode, infer, results):
                 # Verify model units and direction independently of fluent wording.
                 checked_action(text, json.dumps(dict(action="move", direction=proposed["direction"],
                                                      mm=proposed["mm"])))
+    if grasp == "graspgenx" and any(step["tool"] == "hold" for step in steps):
+        raise ValueError("Use 'pick the red cube and place it in the green bin' or type grasp for MTC.")
     execute = mode == "execute"
     while steps:
         step = steps.pop(0)
@@ -204,6 +230,8 @@ def turn(node, chat, prompt, mode, infer, results):
                 raise RuntimeError("Already attached. Inspect the gripper.")
             if input("Execute this step in Isaac Sim? [y/N] ").strip().lower() != "y":
                 raise ValueError("Cancelled remaining steps.")
+            if name == "place":
+                check_sphere_grip(state(node))
         try:
             result = invoke(node, step, execute, pair)
         except RuntimeError as exc:
@@ -230,6 +258,7 @@ def turn(node, chat, prompt, mode, infer, results):
             if name=="hold" and not .02 < after["knuckle_rad"] < .68:
                 raise RuntimeError("Gripper near a travel limit. Verify the grasp before continuing.")
             if name=="hold":
+                check_sphere_grip(after)
                 print("Check the camera to verify physical contact. Attachment alone is insufficient.")
             image = frame(node)
             if not direct:
@@ -257,8 +286,19 @@ def main():
     node = rclpy.create_node("qwen_planner")
     try:
         mode = "preview"
+        grasp = "mtc" if sys.argv[1:] else choose_grasp()
+        if grasp is None:
+            return
+        if not sys.argv[1:]:
+            print("Using", "MTC" if grasp == "mtc" else "GraspGenX", "(type grasp to switch)")
         prompts = sys.argv[1:] or iter(lambda: input(mode + "> ").strip(), "exit")
         for prompt in prompts:
+            if not sys.argv[1:] and prompt.lower() == "grasp":
+                grasp = choose_grasp()
+                if grasp is None:
+                    break
+                print("Using", "MTC" if grasp == "mtc" else "GraspGenX")
+                continue
             if not sys.argv[1:] and prompt in ("preview", "execute"):
                 mode = prompt
                 print("Confirm each simulated motion." if mode=="execute" else "Preview only.")
@@ -274,7 +314,7 @@ def main():
             try:
                 with open("/tmp/ur5e-pick-cli.lock","a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    turn(node, chat, prompt, mode, infer, results)
+                    turn(node, chat, prompt, mode, infer, results, grasp)
             except (RuntimeError,ValueError,BlockingIOError) as exc:
                 print("Stopped:",exc)
                 results.append({"stopped":str(exc)})

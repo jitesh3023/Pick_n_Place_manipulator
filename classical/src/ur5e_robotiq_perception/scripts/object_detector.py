@@ -304,6 +304,19 @@ class ObjectDetector(Node):
         return cam @ r.T + np.array([tr.x, tr.y, tr.z]), None
 
     def _validated_box(self, query, points):
+        if query in ("orange sphere", "orange ball"):
+            # A bounding box on the visible cap is biased toward the camera.
+            # Fit the center using the curved depth surface instead.
+            design = np.column_stack((2 * points, np.ones(len(points))))
+            fit, _, rank, _ = np.linalg.lstsq(design, (points ** 2).sum(axis=1), rcond=None)
+            center = fit[:3]
+            radii = np.linalg.norm(points - center, axis=1)
+            if (rank != 4 or abs(center[2] - self.support_z - .0305) > .003
+                    or np.mean(abs(radii - .0305) < .0025) < .90):
+                raise ValueError("Unreliable tabletop ball depth. Scene unchanged.")
+            pose = Pose()
+            pose.position.x, pose.position.y, pose.position.z = center.tolist()
+            return pose, Vector3(x=.061, y=.061, z=.061)
         if query == "yellow cylinder":
             pose, size = self._fit_box(points)
             if not (.040 <= size.x <= .065 and .040 <= size.y <= .065 and .070 <= size.z <= .090):
