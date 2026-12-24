@@ -354,14 +354,18 @@ def main():
                         from depth_inventory import depth_scan
                         from selection import select_next, show_selection
                         mode = "preview"
-                        print("Goal preview only. No motion requested.")
+                        print("One transfer only. Returning to preview afterward.")
                         print(json.dumps(goal, indent=2))
                         labels = discover(frame(node), infer)
                         print("Qwen proposes:", ", ".join(labels) or "no labels")
                         detections = scan(node, labels) if labels else []
                         groups = depth_scan(node)
                         matched = show_inventory(groups, detections)
-                        show_selection(select_next(goal, groups, matched, infer))
+                        choice = select_next(goal, groups, matched, infer)
+                        show_selection(choice)
+                        if choice is not None:
+                            from transfer import transfer_one
+                            transfer_one(node, choice, groups, matched, grasp, original_mode == "execute")
                         continue
                     turn(node, chat, prompt, mode, infer, results, grasp)
             except (RuntimeError,ValueError,BlockingIOError) as exc:

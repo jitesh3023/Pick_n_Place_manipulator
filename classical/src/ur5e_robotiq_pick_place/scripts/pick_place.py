@@ -12,6 +12,7 @@ import numpy as np
 from sensor_msgs_py.point_cloud2 import read_points_numpy
 import copy
 import math
+import json
 import re
 import sys
 import threading
@@ -195,6 +196,20 @@ def retrieval_bin(points, target):
     for (i, j), height in cells.items():
         add((i+.5)/200, (j+.5)/200, .005, .005, height)
     return box
+
+
+def matches_selection(result, expected):
+    """Check the actual detector box used by MTC against the selected cluster."""
+    pos = result.pose.pose.position
+    q = result.pose.pose.orientation
+    yaw = 2 * math.atan2(q.z, q.w)
+    c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+    size = result.size
+    x, y, top, width, depth = expected
+    return (math.hypot(pos.x-x, pos.y-y) <= .015
+            and abs(pos.z + size.z/2 - top) <= .015
+            and abs(c*size.x + s*size.y - width) <= .020
+            and abs(s*size.x + c*size.y - depth) <= .020)
 
 
 def slug(text):
@@ -397,7 +412,7 @@ class PickPlaceNode(Node):
             self.get_logger().info("Empty filtered frame. Verified raw table depth and scene geometry.")
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
-    def _transfer(self, obj, target, plan_only, *, use_graspgenx):
+    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None):
         obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
         obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
         retrieval = obj.endswith(" from the green bin")
@@ -436,6 +451,8 @@ class PickPlaceNode(Node):
                     return False, err if not result else result.message
                 if result.pose.header.frame_id != "world":
                     return False, "Expected world coordinates."
+                if expected is not None and not matches_selection(result, expected):
+                    return False, "Detection differs from selected cluster. Rescan before trying again."
                 if not use_graspgenx:
                     candidates = None
                     break
@@ -484,6 +501,21 @@ class PickPlaceNode(Node):
     # ---------- service ----------
     def _on_request(self, req, res):
         text = req.instruction.strip().lower()
+        if text.startswith("inventory_transfer "):
+            try:
+                data = json.loads(text.removeprefix("inventory_transfer "))
+                name, target, grasp = data["name"], data["destination"], data["grasp"]
+                if (not re.fullmatch(r"[a-z][a-z0-9 -]{0,59}", name) or " from " in name
+                        or target not in ("table", "green bin") or grasp not in ("mtc", "graspgenx")):
+                    raise ValueError("Invalid inventory transfer")
+                if target == "table":
+                    name += " from the green bin"
+                res.success, res.message = self._transfer(
+                    name, target, req.plan_only, use_graspgenx=grasp == "graspgenx",
+                    expected=tuple(data["bounds"]))
+            except Exception as exc:
+                res.message = f"Inventory transfer failed: {exc}"
+            return res
         if text.startswith("graspgenx "):
             match = INSTRUCTION.fullmatch(text.removeprefix("graspgenx ").strip())
             if not match:

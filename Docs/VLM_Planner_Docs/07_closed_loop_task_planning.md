@@ -214,3 +214,43 @@ flowchart TD
 I asked Qwen to prefer more space around an object and use a compact footprint to break ties. Python measures the shortest horizontal distance from each visible bounding box to another cluster, the table edge or a bin wall. The model returns only an ID. Python verifies that ID against the current source candidates and takes the destination from the original goal.
 
 This gap is a ranking hint. It does not account for gripper orientation, arm reach or hidden obstacles. IDs expire with the scan.
+
+## Step 4 — Preview or execute one transfer
+
+I kept the same goal prompt. “Empty the table” now starts **one** transfer cycle. The planner returns to preview after the selected object, even if more remain. It does not yet check physical placement or repeat the goal.
+
+```mermaid
+flowchart TD
+    A["Step 3 selection and depth bounds"] --> B["Resolve one detector query and show the route"]
+    B --> C{"Mode?"}
+    C -->|Preview| D["Request planning only"]
+    C -->|Execute| E{"Confirm this one transfer?"}
+    E -->|No| F["Return to preview"]
+    E -->|Yes| G["Check empty gripper and request one transfer"]
+    D --> H["Detect again and compare with the selected cluster"]
+    G --> H
+    H -->|Mismatch| F
+    H -->|Match| I["Plan using the chosen grasp generator and MTC"]
+    I -->|Preview or planning failure| F
+    I -->|Confirmed execution and complete plan| J["Execute once and check release state"]
+    J --> F
+```
+
+### How to try it
+
+Start a fresh `bash VLM_Planner/plan.sh` session. Select 1 for MTC or 2 for GraspGenX. The updated task service must also be running. I restarted the task window once after editing the service.
+
+```text
+preview> empty the table into the bin
+preview> execute
+execute> empty the table into the bin
+Plan and execute this one transfer in Isaac Sim? [y/N]
+```
+
+Enter or `n` cancels. Type `y` to authorize one complete pick and place. Review the object and destination each time. Execution scans again and plans a fresh path, so the selection can change since the previous preview. For the reverse direction, use `empty the bin`.
+
+### How the selected object reaches MoveIt
+
+[transfer.py](../../VLM_Planner/transfer.py) uses the selected cluster's descriptions and dimensions to resolve familiar aliases. For example, the scan's “purple rectangle” became “purple block”. A single unfamiliar description can go to the detector directly. Conflicting unresolved descriptions stop the request.
+
+The existing PickPlace service receives an internal `inventory_transfer` request including the grasp generator, destination and cluster measurements. [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) compares the detected box with the selection before planning. The XY center and top height must each agree within 15 mm, and each horizontal span within 20 mm. These tolerances can catch a moved object but cannot prove identity. An execution failure never triggers automatic resubmission.

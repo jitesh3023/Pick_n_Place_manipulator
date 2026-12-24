@@ -58,3 +58,18 @@ class CuboidGraspTests(unittest.TestCase):
         self.assertLess(max(xs), .0475)
         self.assertTrue(all(abs(p.pose.position.y) < 1e-6 for p in poses))
         self.assertAlmostEqual(abs(poses[0].pose.orientation.z), 2**-.5)
+
+
+class SelectionGuardTests(unittest.TestCase):
+    def test_moved_or_different_object(self):
+        from pick_place import matches_selection
+        result = SimpleNamespace(pose=PoseStamped(), size=Vector3(x=.05, y=.05, z=.05))
+        pos = result.pose.pose.position
+        pos.x, pos.y, pos.z = .5, -.2, .025
+        expected = [.5, -.2, .05, .05, .05]
+        self.assertTrue(matches_selection(result, expected))
+        pos.x += .04
+        self.assertFalse(matches_selection(result, expected))
+        pos.x = .5
+        result.size.x = .095
+        self.assertFalse(matches_selection(result, expected))
