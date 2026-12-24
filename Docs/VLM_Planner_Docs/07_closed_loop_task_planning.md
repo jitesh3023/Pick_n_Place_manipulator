@@ -353,3 +353,33 @@ With all five objects inside the green bin, the first three GraspGenX batches re
 MTC then rejected the vertical approaches because the open gripper hit a wall. For this GraspGenX retrieval, [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) starts the approach at a 0.19 rad knuckle angle and models the ball as a sphere. It keeps the screened candidates and adds tilted alternatives around the relevant bin diagonal. The alternatives preserve the seed TCP position and keep the jaws level. MTC checks them against the bin and nearby contents.
 
 Two sphere-to-table previews produced complete plans. The final run screened 10 valid candidates. I restarted only the grasps and task services. No physical retrieval was attempted, so grip retention during the angled lift still needs testing.
+
+## Step 7 — Recover when an object disappears after release
+
+The orange sphere left the bin, but I could not find it on the table. Rolling off the edge is one possibility. The camera did not establish where it went.
+
+### Gentler sphere placement
+
+For the simulated orange sphere going from the bin to the table, [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) now targets 2 mm of clearance instead of 5 mm. The final 40–60 mm uses a vertical Cartesian descent with velocity and acceleration scaling reduced from 0.20 to 0.08. The gripper stays open and stationary for another 0.6 seconds before retreating. This does not change the other objects or bin drops.
+
+### When the loop continues
+
+```mermaid
+flowchart TD
+    A["Trajectory succeeded and release confirmed"] --> B["Observe placement"]
+    B -->|Verified| C["Continue the original goal"]
+    B -->|Missing detection| D["Repeat observation once without motion"]
+    D -->|Verified| C
+    D -->|Still missing| E["Record missing object and rescan both areas"]
+    E --> F{"Open empty gripper, fresh scans and all other clusters accounted for?"}
+    F -->|Yes| G["Continue with remaining objects under the original approval"]
+    F -->|No| S["Stop and report uncertainty"]
+    B -->|Ambiguous, unstable or wrong location| S
+    D -->|Other failure| S
+```
+
+[verification.py](../../VLM_Planner/verification.py) distinguishes a missing detection from a conflicting observation. [transfer.py](../../VLM_Planner/transfer.py) only retries the observation. [goal_loop.py](../../VLM_Planner/goal_loop.py) checks that the selected cluster left the source and the other source and destination clusters still match within 25 mm on fresh scans. A missing item never counts as verified. The final report lists it as incomplete even if the source is visibly clear. A timeout, uncertain release, planning failure or unexpected cluster still stops the run. No motion is retried.
+
+### Step 7 follow-up — choosing a table spot after an unverified release
+
+The camera saw clear tabletop at (0.50, −0.20) m while MoveIt still tracked the orange sphere there. MTC rejected all 16 red cube placement poses. For bin retrieval, both grasp generators now skip table patches overlapping tracked world-frame boxes or spheres, then check fresh depth at the remaining sites. The planner keeps the collision objects and all MTC checks. If no site passes, it stops before motion. A missing sphere remains unverified.

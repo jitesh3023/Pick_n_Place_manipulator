@@ -3,7 +3,13 @@ import json
 
 from conversation import call, state
 from inventory import detector_name
-from verification import verify_placement
+from verification import MissingDetection, verify_placement
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class MissingObject:
+    name: str
 
 
 def transfer_query(names, bounds, source):
@@ -61,8 +67,13 @@ def transfer_one(node, choice, groups, labels, grasp, execute):
         if after["moveit_attached"] or not abs(after["knuckle_rad"]) < .02:
             raise RuntimeError("Release unconfirmed. Inspect the gripper before continuing.")
         print("Checking placement with fresh RGB and depth...")
-        try:
-            return verify_placement(node, name, destination, groups, index)
-        except (RuntimeError, ValueError, TimeoutError) as exc:
-            print(f"Placement unverified after execution: {exc}")
-            return False
+        for attempt in range(2):
+            try:
+                return verify_placement(node, name, destination, groups, index)
+            except MissingDetection:
+                if attempt:
+                    return MissingObject(name)
+                print(f"{name} not detected. Rechecking without moving.")
+            except (RuntimeError, ValueError, TimeoutError) as exc:
+                print(f"Placement unverified after execution: {exc}")
+                return False

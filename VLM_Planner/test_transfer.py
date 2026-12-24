@@ -51,3 +51,14 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(transfer_query(["striped pouch"], bounds, "table"), "striped pouch")
         with self.assertRaises(ValueError):
             transfer_query(["yellow sphere","red block"],bounds,"table")
+
+    @patch("transfer.state", return_value={"moveit_attached": [], "knuckle_rad": .001})
+    @patch("transfer.submit")
+    @patch("transfer.verify_placement")
+    def test_missing_rechecks_vision_only(self, verify, submit, state):
+        from transfer import MissingObject, MissingDetection
+        verify.side_effect = MissingDetection("not visible")
+        result = transfer_one(None, self.choice, self.groups, self.labels, "mtc", True)
+        self.assertEqual(result, MissingObject("purple block"))
+        self.assertEqual(verify.call_count, 2)
+        submit.assert_called_once()

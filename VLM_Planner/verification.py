@@ -11,9 +11,15 @@ def center(group):
     return ((lo[0]+hi[0])/2, (lo[1]+hi[1])/2)
 
 
+class MissingDetection(ValueError):
+    """No detector hit, distinct from an ambiguous depth match."""
+
+
 def observe(node, name):
     detections = scan(node, [name])
     groups, stamp = depth_scan(node, stamped=True)
+    if detections[0][1] is None:
+        raise MissingDetection(f"{name} not detected")
     labels, _ = fuse(groups, detections)
     hits = [group for group, names in zip(groups, labels) if name in names]
     if len(hits) != 1:

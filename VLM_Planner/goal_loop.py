@@ -5,7 +5,7 @@ from conversation import state
 from depth_inventory import depth_scan
 from inventory import detector_name, discover, fuse, scan, show_inventory
 from selection import select_next, show_selection
-from transfer import transfer_one, transfer_query
+from transfer import MissingObject, transfer_one, transfer_query
 from verification import center
 
 
@@ -59,7 +59,17 @@ def check_progress(expected, current):
 
 
 def run_goal(node, goal, grasp, execute, infer, frame):
+    missing = []
+    try:
+        return _run_goal(node, goal, grasp, execute, infer, frame, missing)
+    finally:
+        if missing:
+            print("Goal incomplete. Missing or unverified:", ", ".join(missing))
+
+
+def _run_goal(node, goal, grasp, execute, infer, frame, missing):
     source = goal["source"]
+    pending = None
     previous_stamp = None
     expected = None
     verified = 0
@@ -71,11 +81,23 @@ def run_goal(node, goal, grasp, execute, infer, frame):
         current = [g for g in groups if g[0] == source]
         if expected is not None:
             check_progress(expected, current)
+        if pending is not None:
+            # Every other object must still be accounted for in both areas.
+            destination = goal["destination"]
+            check_progress(pending, [g for g in groups if g[0] == destination])
+            again, later = depth_scan(node, source=destination, stamped=True)
+            if later <= stamp:
+                raise RuntimeError("Stale recovery scan.")
+            check_progress(pending, [g for g in again if g[0] == destination])
+            check_progress(expected, [g for g in again if g[0] == source])
+            previous_stamp = later
+            pending = None
+            print("Remaining scene consistent. Continuing with the original goal.")
         print(f"Verified transfers: {verified}. Visible candidates on {source}: {len(current)}.")
         if not current:
             # Check again without inferring another motion or assuming hidden objects moved.
             again, later = depth_scan(node, source=source, stamped=True)
-            if later <= stamp or any(g[0] == source for g in again):
+            if later <= previous_stamp or any(g[0] == source for g in again):
                 raise RuntimeError("Source clearance not confirmed by a second fresh scan.")
             print(f"No visible depth candidates remain on {source}. Check for hidden objects.")
             return verified
@@ -83,7 +105,7 @@ def run_goal(node, goal, grasp, execute, infer, frame):
         show_selection(choice)
         if choice is None:
             return verified
-        if execute and verified == 0:
+        if execute and expected is None:
             prompt = (f"Execute the whole goal in Isaac Sim using {grasp} "
                       f"(up to {len(current)} transfers from {source} to {goal['destination']}, "
                       "no further prompts)? [y/N] ")
@@ -91,9 +113,16 @@ def run_goal(node, goal, grasp, execute, infer, frame):
                 print("Goal cancelled. No motion requested.")
                 return 0
         result = transfer_one(node, choice, groups, labels, grasp, execute)
-        if not execute or result is not True:
+        if not execute:
             return verified
-        verified += 1
         picked = int(choice["id"][1:]) - 1
+        if isinstance(result, MissingObject):
+            missing.append(result.name)
+            print(f"Missing after release: {result.name}. Checking both areas before continuing.")
+            pending = [g for g in groups if g[0] == goal["destination"]]
+        elif result is True:
+            verified += 1
+            print(f"Verified transfer {verified}. Rescanning before the next decision.")
+        else:
+            return verified
         expected = [g for i, g in enumerate(groups) if g[0] == source and i != picked]
-        print(f"Verified transfer {verified}. Rescanning before the next decision.")

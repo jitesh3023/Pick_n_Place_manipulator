@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from goal_loop import run_goal
+from transfer import MissingObject
 
 
 def item(x, area="table"):
@@ -70,6 +71,26 @@ class GoalLoopTests(unittest.TestCase):
         self.run_goal(False)
         self.run_goal()
         self.confirm.assert_not_called()
+
+    def test_missing_first_continues_once_without_new_approval(self):
+        self.observe_scene.side_effect = [scene([A, B], 1), scene([B], 2), scene([BIN], 4)]
+        self.depth_scan.side_effect = [([B], 3), ([BIN], 5)]
+        self.transfer_one.side_effect = [MissingObject("ball"), True]
+        with patch("builtins.print") as report:
+            self.assertEqual(self.run_goal(), 1)
+        report.assert_any_call("Goal incomplete. Missing or unverified:", "ball")
+        self.assertEqual(self.transfer_one.call_count, 2)
+        self.confirm.assert_called_once()
+
+    def test_missing_stops_on_unexpected_destination_or_stale_scan(self):
+        for after, later in [([B, BIN], 3), ([B], 2), ([A, B], 3)]:
+            self.transfer_one.reset_mock()
+            self.observe_scene.side_effect = [scene([A, B], 1), scene([B], 2)]
+            self.depth_scan.return_value = (after, later)
+            self.transfer_one.return_value = MissingObject("ball")
+            with self.assertRaises(RuntimeError):
+                self.run_goal()
+            self.transfer_one.assert_called_once()
 
     def test_reverse(self):
         self.goal.update(source="green bin", destination="table")

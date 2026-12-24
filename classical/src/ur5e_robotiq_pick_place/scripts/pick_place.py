@@ -136,6 +136,26 @@ def bin_obstacle(height=BIN_HEIGHT):
     return box
 
 
+def add_release_pause(solution):
+    """Extend the final opening command before the arm retreats."""
+    for sub in reversed(solution.sub_trajectory):
+        trajectory = sub.trajectory.joint_trajectory
+        if list(trajectory.joint_names) != ["robotiq_85_left_knuckle_joint"] or not trajectory.points:
+            continue
+        last = trajectory.points[-1]
+        if len(last.positions) != 1 or not abs(last.positions[0]) < .02:
+            break
+        hold = copy.deepcopy(last)
+        hold.velocities = [0.] * len(last.velocities)
+        hold.accelerations = [0.] * len(last.accelerations)
+        stamp = hold.time_from_start
+        extra, stamp.nanosec = divmod(stamp.nanosec + 600_000_000, 1_000_000_000)
+        stamp.sec += extra
+        trajectory.points.append(hold)
+        return
+    raise RuntimeError("Missing sphere release trajectory. No motion requested.")
+
+
 def bin_ball_grasps(seed):
     """Tilt a screened sphere TCP about the jaw axis to clear the bin corner."""
     pos = seed.pose.position
@@ -167,6 +187,28 @@ def cuboid_grasps(block):
             rot = pose.pose.orientation
             rot.z, rot.w = math.sin((yaw+flip)/2), math.cos((yaw+flip)/2)
             yield pose
+
+
+def table_spot_reserved(objects, target_id, tx, ty):
+    """Screen the 14 cm release patch against tracked loose objects."""
+    for name, obj in objects.items():
+        if name in (target_id, "preview_table", "green_bin", "green_bin_please"):
+            continue
+        # Detector objects have one centered primitive in world coordinates.
+        # MTC still checks the full geometry for every candidate.
+        if obj.header.frame_id != "world" or len(obj.primitives) != 1:
+            continue
+        primitive = obj.primitives[0]
+        if primitive.type == SolidPrimitive.SPHERE:
+            radius = primitive.dimensions[0]
+        elif primitive.type == SolidPrimitive.BOX:
+            radius = math.hypot(*primitive.dimensions[:2]) / 2
+        else:
+            continue
+        pos = obj.pose.position
+        if max(abs(pos.x - tx), abs(pos.y - ty)) <= .07 + radius:
+            return True
+    return False
 
 
 def validate_table_depth(points, support_z):
@@ -500,8 +542,14 @@ class PickPlaceNode(Node):
                 place.pose.position.z += size.z/2 + self.place_clearance
         if retrieval:
             points = self._bin_points()
+            objects, err = self._scene_objects()
+            if objects is None:
+                return False, err or "Cannot check table occupancy."
             for tx, ty in [(self.table_x, self.table_y), (.50, -.20), (.32, -.25),
                            (.66, -.25), (.33, -.08), (.66, -.08)]:
+                if table_spot_reserved(objects, result.object_id, tx, ty):
+                    self.get_logger().info(f"Skipping occupied MoveIt table area at ({tx}, {ty})")
+                    continue
                 region = points[(abs(points[:, 0]-tx) < .07) & (abs(points[:, 1]-ty) < .07)]
                 floor = region[abs(region[:, 2]-self.support_z) < .004]
                 if len(floor) >= 500 and not np.any(region[:, 2] > self.support_z+.01):
@@ -511,6 +559,8 @@ class PickPlaceNode(Node):
             else:
                 return False, "Table release area is occupied or obscured. No motion requested."
             boxes.append(retrieval_bin(points, result))
+        if retrieval and result.object_id in ("orange_sphere", "orange_ball"):
+            place.pose.position.z = self.support_z + min(.002, self.place_clearance)
         place.pose.position.z += size.z/2
         generator = "GraspGenX" if use_graspgenx else "MTC"
         label = f"{generator} {obj} -> {target}"
@@ -767,8 +817,8 @@ class PickPlaceNode(Node):
             v.vector.z = z
             return v
 
-        def move_relative(name, z, dist):
-            stage = stages.MoveRelative(name, cartesian)
+        def move_relative(name, z, dist, solver=cartesian):
+            stage = stages.MoveRelative(name, solver)
             stage.group = self.arm
             stage.ik_frame = hand_frame
             stage.min_distance, stage.max_distance = dist
@@ -794,6 +844,7 @@ class PickPlaceNode(Node):
         retrieval = False
         if learned:
             candidates, boxes, held, clearance_goal, retrieval = learned
+        settle_ball = retrieval and obj_id in ("orange_sphere", "orange_ball")
         if retrieval:
             existing, err = self._scene_objects()
             if existing is None:
@@ -922,7 +973,13 @@ class PickPlaceNode(Node):
 
             place = core.SerialContainer("place object")
             # Plan backwards from the release pose so OMPL connects above the surface.
-            if op == "place":
+            if settle_ball:
+                descent = core.CartesianPath()
+                descent.max_velocity_scaling_factor = self.velocity_scaling * .4
+                descent.max_acceleration_scaling_factor = self.acceleration_scaling * .4
+                descent.step_size = .005
+                place.add(move_relative("lower sphere to table", -1., (.04, .06), descent))
+            elif op == "place":
                 place.add(move_relative("lower to place", -1.0, self.approach))
             place_gen.object = obj_id
             place_gen.pose = place_pose
@@ -967,11 +1024,14 @@ class PickPlaceNode(Node):
             return None
         solution = task.solutions[0]
         task.publish(solution)
+        trajectory = solution.toMsg()
+        if settle_ball:
+            add_release_pause(trajectory)
         if plan_only:
-            return True, f"planned, not executed"
+            return True, "planned, not executed"
         if learned:
             self._learned_hand(False)
-        ok, msg = self._execute(solution.toMsg())
+        ok, msg = self._execute(trajectory)
         if learned and candidates is not None and ok:
             return True, "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)

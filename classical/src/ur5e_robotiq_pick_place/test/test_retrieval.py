@@ -7,7 +7,9 @@ import numpy as np
 from geometry_msgs.msg import PoseStamped, Vector3
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from pick_place import retrieval_bin
+from pick_place import retrieval_bin, table_spot_reserved
+from moveit_msgs.msg import CollisionObject
+from shape_msgs.msg import SolidPrimitive
 
 
 class RetrievalTests(unittest.TestCase):
@@ -15,6 +17,16 @@ class RetrievalTests(unittest.TestCase):
         self.block = SimpleNamespace(pose=PoseStamped(), size=Vector3(x=.045, y=.095, z=.045))
         pos = self.block.pose.pose.position
         pos.x, pos.y, pos.z = .55, .37, .0325
+
+    def test_tracked_sphere_reserves_depth_clear_table_spot(self):
+        obj = CollisionObject(id="orange_sphere")
+        obj.header.frame_id = "world"
+        obj.pose.position.x, obj.pose.position.y = .50, -.20
+        obj.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[.03])]
+        scene = {obj.id: obj}
+        self.assertTrue(table_spot_reserved(scene, "red_cube", .50, -.20))
+        self.assertFalse(table_spot_reserved(scene, "red_cube", .32, -.25))
+        self.assertFalse(table_spot_reserved(scene, obj.id, .50, -.20))
 
     def test_protect_neighbors_without_filling_bin(self):
         points = np.array([[.55, .37, .055]]*110 + [[.65, .42, .06]])
@@ -88,3 +100,19 @@ class BinBallTests(unittest.TestCase):
             self.assertAlmostEqual(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w, 1.)
             self.assertAlmostEqual(2*(q.x*q.z - q.w*q.y), 0.)
             self.assertLess(1 - 2*(q.x*q.x + q.y*q.y), -.9)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_open_dwell_with_time_carry(self):
+        from pick_place import add_release_pause
+        from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+        trajectory = JointTrajectory(joint_names=["robotiq_85_left_knuckle_joint"])
+        point = JointTrajectoryPoint(positions=[.0], velocities=[.0])
+        point.time_from_start.nanosec = 800000000
+        trajectory.points.append(point)
+        sub = SimpleNamespace(trajectory=SimpleNamespace(joint_trajectory=trajectory))
+        add_release_pause(SimpleNamespace(sub_trajectory=[sub]))
+        self.assertEqual(len(trajectory.points), 2)
+        last = trajectory.points[-1]
+        self.assertEqual((last.time_from_start.sec, last.time_from_start.nanosec), (1,400000000))
+        self.assertEqual(last.positions, point.positions)
