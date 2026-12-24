@@ -73,3 +73,18 @@ class SelectionGuardTests(unittest.TestCase):
         pos.x = .5
         result.size.x = .095
         self.assertFalse(matches_selection(result, expected))
+
+
+class BinBallTests(unittest.TestCase):
+    def test_tilted_grasps_preserve_center_and_level_jaws(self):
+        from pick_place import bin_ball_grasps
+        seed = PoseStamped()
+        seed.pose.position.x, seed.pose.position.y = .651, .424
+        poses = list(bin_ball_grasps(seed))
+        self.assertTrue(poses)
+        for tcp in poses:
+            self.assertEqual(tcp.pose.position, seed.pose.position)
+            q = tcp.pose.orientation
+            self.assertAlmostEqual(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w, 1.)
+            self.assertAlmostEqual(2*(q.x*q.z - q.w*q.y), 0.)
+            self.assertLess(1 - 2*(q.x*q.x + q.y*q.y), -.9)

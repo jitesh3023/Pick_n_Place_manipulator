@@ -136,6 +136,24 @@ def bin_obstacle(height=BIN_HEIGHT):
     return box
 
 
+def bin_ball_grasps(seed):
+    """Tilt a screened sphere TCP about the jaw axis to clear the bin corner."""
+    pos = seed.pose.position
+    diagonal = -45 if (pos.x-BIN_X)*(pos.y-BIN_Y) >= 0 else 45
+    for offset in (0, 180, 10, -10, 170, 190):
+        half_yaw = math.radians(diagonal + offset)/2
+        for tilt in (10, 18, 25, -10, -18, -25):
+            tcp = copy.deepcopy(seed)
+            q = tcp.pose.orientation
+            # Rz(yaw) Rx(180 + tilt) keeps both fingertips at equal height.
+            half_roll = math.radians(180 + tilt)/2
+            q.x = math.cos(half_yaw)*math.sin(half_roll)
+            q.y = math.sin(half_yaw)*math.sin(half_roll)
+            q.z = math.sin(half_yaw)*math.cos(half_roll)
+            q.w = math.cos(half_yaw)*math.cos(half_roll)
+            yield tcp
+
+
 def cuboid_grasps(block):
     sx, sy, _ = block.primitives[0].dimensions
     q = block.pose.orientation
@@ -462,6 +480,8 @@ class PickPlaceNode(Node):
                 if query == target:
                     break
                 candidates = self._valid_tcps(selection, result)
+                if candidates and retrieval and result.object_id in ("orange_ball", "orange_sphere"):
+                    candidates.extend(bin_ball_grasps(candidates[0]))
                 if candidates:
                     break
                 self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
@@ -471,6 +491,9 @@ class PickPlaceNode(Node):
             size = result.size
             box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x,size.y,size.z])]
             box.primitive_poses = [PoseStamped().pose]
+            if retrieval and result.object_id in ("orange_sphere", "orange_ball"):
+                # A rotated jaw pair clips the corners of a cube proxy.
+                box.primitives = [SolidPrimitive(type=SolidPrimitive.SPHERE, dimensions=[size.z/2])]
             boxes.append(box)
             if query == target:
                 place = copy.deepcopy(result.pose)
@@ -814,7 +837,11 @@ class PickPlaceNode(Node):
         if op in ("hold", "transfer"):
             # MTC takes ownership on add(), after which the Python handle is unusable,
             # so generators get their monitored stage before that stage is added.
-            open_hand = gripper("open hand", "open")
+            # Reduce the open knuckle span near the bin walls while leaving
+            # clearance on both sides of the 61 mm ball.
+            ball_in_bin = retrieval and candidates is not None and obj_id in ("orange_sphere", "orange_ball")
+            opening = {"robotiq_85_left_knuckle_joint": .19} if ball_in_bin else "open"
+            open_hand = gripper("open hand", opening)
             if learned and candidates is not None:
                 grasps = core.Alternatives("GraspGenX candidates")
                 for rank, tcp in enumerate(candidates, 1):

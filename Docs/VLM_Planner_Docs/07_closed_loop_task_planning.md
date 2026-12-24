@@ -345,3 +345,11 @@ The loop verified the red cube and yellow cylinder, then selected the blue cube.
 [The detector](../../classical/src/ur5e_robotiq_perception/scripts/object_detector.py) now clips red and blue cube points to the fitted, oriented cube with a 3 mm tolerance before publishing. [The grasp node](../../VLM_Planner/grasp_preview.py) also returns an empty pose array with the request header on a rejected cloud. The task service can distinguish that rejection from a missing response and use its existing bounded detection retries.
 
 After restarting vision and grasps, I measured 310 points on the blue cube and seven screened grasps. The GraspGenX preview planned a drop at (0.500, 0.345, 0.165) m with four items already in the bin. I did not execute the transfer. [The rejection test](../../VLM_Planner/tests/test_grasp_timeout.py) checks the matching header and empty result.
+
+### Step 6 live run — Retrieving the orange sphere near a corner
+
+With all five objects inside the green bin, the first three GraspGenX batches rejected all 144 screened candidates. [sphere_grasp.py](../../VLM_Planner/sphere_grasp.py) expected the 61 mm ball center at 30.5 mm above world zero. Inside the bin the 10 mm floor raises that center to 40.5 mm. Using the correct support restored the centered grasps.
+
+MTC then rejected the vertical approaches because the open gripper hit a wall. For this GraspGenX retrieval, [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) starts the approach at a 0.19 rad knuckle angle and models the ball as a sphere. It keeps the screened candidates and adds tilted alternatives around the relevant bin diagonal. The alternatives preserve the seed TCP position and keep the jaws level. MTC checks them against the bin and nearby contents.
+
+Two sphere-to-table previews produced complete plans. The final run screened 10 valid candidates. I restarted only the grasps and task services. No physical retrieval was attempted, so grip retention during the angled lift still needs testing.

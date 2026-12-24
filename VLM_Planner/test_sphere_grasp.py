@@ -12,6 +12,10 @@ class SphereTests(unittest.TestCase):
         points = center + .0305 * directions / np.linalg.norm(directions, axis=1)[:, None]
         np.testing.assert_allclose(ball_center(points), center, atol=.0001)
         self.assertIsNone(ball_center(points + [0., 0., .05]))
+        in_bin = points + [.011, .724, .010]
+        np.testing.assert_allclose(ball_center(in_bin), [.651, .424, .0405], atol=.0001)
+        self.assertIsNone(ball_center(in_bin - [0., 0., .010]))
+        self.assertIsNone(ball_center(points + [0., 0., .010]))
         points[:, 2] = .05
         self.assertIsNone(ball_center(points))
 
