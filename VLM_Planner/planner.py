@@ -352,13 +352,16 @@ def main():
                     if goal is not None:
                         from inventory import discover, scan, show_inventory
                         from depth_inventory import depth_scan
+                        from selection import select_next, show_selection
                         mode = "preview"
                         print("Goal preview only. No motion requested.")
                         print(json.dumps(goal, indent=2))
                         labels = discover(frame(node), infer)
                         print("Qwen proposes:", ", ".join(labels) or "no labels")
                         detections = scan(node, labels) if labels else []
-                        show_inventory(depth_scan(node), detections)
+                        groups = depth_scan(node)
+                        matched = show_inventory(groups, detections)
+                        show_selection(select_next(goal, groups, matched, infer))
                         continue
                     turn(node, chat, prompt, mode, infer, results, grasp)
             except (RuntimeError,ValueError,BlockingIOError) as exc:

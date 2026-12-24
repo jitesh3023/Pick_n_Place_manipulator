@@ -133,10 +133,10 @@ flowchart TD
     J --> L["Keep unmatched clusters as unnamed objects"]
     K --> M["Combined inventory"]
     L --> M
-    M -.-> N["Step 3 · Select the next object"]
+    M --> N["Step 3 · Suggest one object in preview"]
 ```
 
-Solid arrows show the current read-only path. Dashed arrows show planned work. The depth used in 2A checks a proposed label. Step 2B looks independently for surface clusters, including ones Qwen may have missed.
+Solid arrows show the current read-only path. The depth used in 2A checks a proposed label. Step 2B looks independently for surface clusters, including ones Qwen may have missed.
 
 ## Step 2B — What can depth find on its own?
 
@@ -191,4 +191,26 @@ Unresolved descriptions: black rectangular block (unverified detection)
 ```
 The scan assumes the scene stays still across sequential observations. Two touching objects can form one cluster, and matching a label to a location cannot verify the shape. IDs apply to one scan only.
 
-**Next step — 3.** Select one candidate for the goal. Step 2C stops after displaying the inventory.
+## Step 3 — Which object should I try first?
+
+I kept the same prompt and added one decision after the combined inventory. This step ends with a suggestion. It does not plan or execute a grasp.
+
+```mermaid
+flowchart TD
+    A["Goal and combined inventory"] --> B["Keep matched clusters in the source"]
+    B --> C{"Any candidates?"}
+    C -->|No| D["Stop with completion unverified"]
+    C -->|Yes| E["Measure gaps to nearby clusters and boundaries"]
+    E --> F["Qwen proposes one ID"]
+    F --> G{"Does the ID belong to this candidate list?"}
+    G -->|No| H["Reject the response"]
+    G -->|Yes| I["Show the object, destination and measured gap"]
+```
+
+### How the choice works
+
+[planner.py](../../VLM_Planner/planner.py) passes the same cluster IDs and matched descriptions shown in the inventory to [selection.py](../../VLM_Planner/selection.py). Each cluster gets one entry even if it has several descriptions. Unnamed clusters still affect the gap calculation but cannot be selected yet.
+
+I asked Qwen to prefer more space around an object and use a compact footprint to break ties. Python measures the shortest horizontal distance from each visible bounding box to another cluster, the table edge or a bin wall. The model returns only an ID. Python verifies that ID against the current source candidates and takes the destination from the original goal.
+
+This gap is a ranking hint. It does not account for gripper orientation, arm reach or hidden obstacles. IDs expire with the scan.

@@ -139,3 +139,4 @@ def show_inventory(groups, detections):
         print("Unresolved descriptions:", ", ".join(unresolved))
     if not groups:
         print("No clusters found. Scene emptiness unverified.")
+    return labels
