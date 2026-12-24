@@ -34,10 +34,23 @@ timeline = omni.timeline.get_timeline_interface()
 timeline.play()
 print("=== PLAYING (Ctrl+C to stop) ===", flush=True)
 
+from pxr import UsdGeom, Gf
+stage = omni.usd.get_context().get_stage()
+traced = [stage.GetPrimAtPath("/World/"+path) for path in
+    ["orange_ball","ur5e_robotiq/robotiq_85_left_finger_tip_link","ur5e_robotiq/robotiq_85_right_finger_tip_link"]]
+trace = open("/tmp/ball_trace.txt", "w", buffering=1)
+prev = -1.
 last = time.time()
 try:
     while app.is_running():
         app.update()
+        now = timeline.get_current_time()
+        if now - prev >= .03 and now < 1500:
+            prev = now
+            transforms = [UsdGeom.Xformable(p).ComputeLocalToWorldTransform(0) for p in traced]
+            ball = transforms[0].ExtractTranslation()
+            coords = [t.GetInverse().Transform(ball) for t in transforms[1:]]
+            print(now, *ball, *coords[0], *coords[1], file=trace)
         if time.time() - last > 10:
             print(f"sim time {timeline.get_current_time():.1f} s", flush=True)
             last = time.time()
