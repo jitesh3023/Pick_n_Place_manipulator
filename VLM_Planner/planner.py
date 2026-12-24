@@ -90,6 +90,27 @@ def frame(node):
                            bytes(msg.data), "raw", mode, msg.step).convert("RGB")
 
 
+GOAL_RULES = """Classify the instruction. Return only one JSON object.
+For moving ALL movable objects between the table and green bin, return
+{"task":"transfer_all","source":"table","destination":"green bin"}
+or reverse the locations as appropriate. Emptying one location means moving
+all its contents to the other. The bin is the green bin.
+For a single object (including pick and place), arm motion, gripper control,
+questions, or conversational replies return {"task":"single"}.
+For requests to move multiple specific objects, subsets or exceptions, or
+unclear group goals return {"task":"clarify"}. Never output robot commands."""
+
+
+def preview_goal(prompt, infer):
+    goal = json.loads(infer(None, prompt, GOAL_RULES))
+    if goal == {"task": "single"}:
+        return None
+    for source, destination in [("table", "green bin"), ("green bin", "table")]:
+        if goal == {"task": "transfer_all", "source": source, "destination": destination}:
+            return goal
+    raise ValueError("Please specify a transfer of all objects between the table and the green bin.")
+
+
 def load():
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
@@ -102,9 +123,11 @@ def load():
 
     @torch.inference_mode()
     def infer(image, prompt, rules=RULES):
-        messages = [{"role":"system","content":[{"type":"text","text":rules}]},
-                    {"role":"user","content":[{"type":"image","image":image},
-                                              {"type":"text","text":prompt}]}]
+        content = [{"type": "text", "text": prompt}]
+        if image is not None:
+            content.insert(0, {"type": "image", "image": image})
+        messages = [{"role": "system", "content": [{"type": "text", "text": rules}]},
+                    {"role": "user", "content": content}]
         inputs = processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
                                                return_dict=True, return_tensors="pt").to("cuda")
         result = model.generate(**inputs, max_new_tokens=260, do_sample=False)
@@ -323,6 +346,12 @@ def main():
             results = []
             original_mode = mode
             try:
+                goal = preview_goal(prompt, infer)
+                if goal is not None:
+                    print("Goal preview only. No motion requested.")
+                    print(json.dumps(goal, indent=2))
+                    mode = "preview"
+                    continue
                 with open("/tmp/ur5e-pick-cli.lock","a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     turn(node, chat, prompt, mode, infer, results, grasp)
