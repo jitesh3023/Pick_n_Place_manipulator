@@ -77,3 +77,15 @@ the knuckle after a hold and again when you confirm placement. A reading near
 0.34 rad can indicate empty fingers even when MoveIt reports an attachment.
 Verify contact in the camera before confirming placement. The ball has its own
 friction and solver settings in the Isaac scene.
+
+### Retrieval from the green bin
+
+Select 1 (MTC) or 2 (GraspGenX) and try `pick the pink cuboid from the green bin and place it on the table` in preview.
+Include “from the green bin” so the detector uses the bin floor and the planner
+checks the walls and nearby contents. The planner checks the configured table
+spot first, then other visible clear spots. Execution replans after confirmation.
+
+For this retrieval command both modes plan the full transfer and ask once
+before execution. If the arm blocks the bin after placement, use `home` with
+an empty gripper in execute mode, confirm the move, then retry the retrieval.
+A preview of home alone leaves the arm in the camera view.

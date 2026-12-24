@@ -21,3 +21,13 @@ class GraspMenuTest(unittest.TestCase):
             planner.turn(None, None, "pick the blue cube and place it in the green bin",
                          "execute", None, [], "graspgenx")
         confirm.assert_called_once()
+
+
+class RetrievalRoutingTest(unittest.TestCase):
+    @patch("planner.state", return_value={"moveit_attached": [], "knuckle_rad": 0})
+    @patch("builtins.input", return_value="n")
+    def test_mtc_bin_source_uses_full_transfer(self, confirm, state):
+        with self.assertRaisesRegex(ValueError, "Cancelled MTC execution"):
+            planner.turn(None, None, "pick the pink cuboid from the green bin and place it on the table",
+                         "execute", None, [], "mtc")
+        confirm.assert_called_once()

@@ -167,6 +167,9 @@ class ObjectDetector(Node):
 
     async def _on_detect(self, req, res):
         query = req.query.strip().lower()
+        in_bin = query.endswith(" from the green bin")
+        if in_bin:
+            query = query.removesuffix(" from the green bin")
         # All clients must use the same MoveIt ID for this one scene object.
         # Otherwise the second box blocks gripper closure on the first.
         if re.fullmatch(r"(?:the )?(?:pink|purple|magenta)[ _-]+(?:block|cuboid)", query):
@@ -250,7 +253,13 @@ class ObjectDetector(Node):
         if err:
             res.message = err
             return res
-        points = points[points[:, 2] > self.support_z + self.min_height]
+        if in_bin:
+            if self.target_frame != "world":
+                res.message = "Bin retrieval requires world coordinates."
+                return res
+            points = points[(abs(points[:, 0] - .55) < .159) & (abs(points[:, 1] - .37) < .109)]
+        support = .010 if in_bin else self.support_z
+        points = points[points[:, 2] > support + self.min_height]
         if len(points) < self.min_points:
             self._publish_debug(rgb, res.bbox, query, ok=False)
             res.message = (f"only {len(points)} 3D points above the surface inside box {res.bbox} "
@@ -258,7 +267,9 @@ class ObjectDetector(Node):
             return res
 
         try:
-            pose, size = self._validated_box(query, points)
+            if in_bin and (points[:, 2].max() > .14 or max(np.ptp(points[:, :2], axis=0)) > .15):
+                raise ValueError("Expected one small object inside the bin.")
+            pose, size = self._validated_box(query, points, support)
         except ValueError as exc:
             self._publish_debug(rgb, res.bbox, query, ok=False)
             res.message = str(exc)
@@ -303,7 +314,7 @@ class ObjectDetector(Node):
         tr = tf.transform.translation
         return cam @ r.T + np.array([tr.x, tr.y, tr.z]), None
 
-    def _validated_box(self, query, points):
+    def _validated_box(self, query, points, support):
         if query in ("orange sphere", "orange ball"):
             # A bounding box on the visible cap is biased toward the camera.
             # Fit the center using the curved depth surface instead.
@@ -311,34 +322,34 @@ class ObjectDetector(Node):
             fit, _, rank, _ = np.linalg.lstsq(design, (points ** 2).sum(axis=1), rcond=None)
             center = fit[:3]
             radii = np.linalg.norm(points - center, axis=1)
-            if (rank != 4 or abs(center[2] - self.support_z - .0305) > .003
+            if (rank != 4 or abs(center[2] - support - .0305) > .003
                     or np.mean(abs(radii - .0305) < .0025) < .90):
                 raise ValueError("Unreliable tabletop ball depth. Scene unchanged.")
             pose = Pose()
             pose.position.x, pose.position.y, pose.position.z = center.tolist()
             return pose, Vector3(x=.061, y=.061, z=.061)
         if query == "yellow cylinder":
-            pose, size = self._fit_box(points)
+            pose, size = self._fit_box(points, support)
             if not (.040 <= size.x <= .065 and .040 <= size.y <= .065 and .070 <= size.z <= .090):
                 raise ValueError("Depth does not match the upright yellow cylinder. Scene unchanged.")
             return pose, size
         # Both scene cubes have a 50 mm face.
         # Depth at the gripper edge can be much closer than the red surface.
         if re.sub(r"[^a-z0-9]+", "_", query).strip("_") not in ("red_cube", "blue_cube"):
-            return self._fit_box(points)
+            return self._fit_box(points, support)
         top = float(np.median(points[:, 2]))
         face = points[np.abs(points[:, 2] - top) <= .003]
-        if (min(abs(top - self.support_z - h) for h in (.05, .07)) > .003
+        if (min(abs(top - support - h) for h in (.05, .07)) > .003
                 or len(face) < max(self.min_points, .6 * len(points))):
             raise ValueError("Unreliable cube depth. Scene unchanged. Move the gripper clear and retry.")
-        pose, size = self._fit_box(face)
+        pose, size = self._fit_box(face, support)
         if not all(.040 <= side <= .055 for side in (size.x, size.y)):
             raise ValueError("Incomplete cube face. Scene unchanged. Move the gripper clear and retry.")
         pose.position.z = top - .025
         size.x = size.y = size.z = .050
         return pose, size
 
-    def _fit_box(self, points):
+    def _fit_box(self, points, support):
         xy = points[:, :2]
         lo, hi = np.percentile(xy, 1, axis=0), np.percentile(xy, 99, axis=0)
         xy = xy[np.all((xy >= lo) & (xy <= hi), axis=1)].astype(np.float32)
@@ -347,9 +358,9 @@ class ObjectDetector(Node):
         yaw = math.radians(angle)
         pose = Pose()
         pose.position.x, pose.position.y = float(cx), float(cy)
-        pose.position.z = (top + self.support_z) / 2.0
+        pose.position.z = (top + support) / 2.0
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
-        return pose, Vector3(x=float(sx), y=float(sy), z=top - self.support_z)
+        return pose, Vector3(x=float(sx), y=float(sy), z=top - support)
 
     async def _add_to_scene(self, object_id, pose, size):
         if not self.scene_client.wait_for_service(timeout_sec=2.0):

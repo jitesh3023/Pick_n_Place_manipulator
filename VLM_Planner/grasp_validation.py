@@ -52,7 +52,7 @@ class Validator:
             raise RuntimeError(f'{client.srv_name} timed out')
         return future.result()
 
-    def prepare(self):
+    def prepare(self, xyz=None):
         req = GetPlanningScene.Request()
         req.components.components = (Parts.ROBOT_STATE | Parts.ROBOT_STATE_ATTACHED_OBJECTS |
                                      Parts.WORLD_OBJECT_GEOMETRY | Parts.OCTOMAP)
@@ -68,6 +68,20 @@ class Validator:
                 urdf.flush()
                 self.model = RobotModel(urdf.name, str(config / 'ur5e_robotiq.srdf'))
         self.scene = PlanningScene(self.model)
+        if xyz is not None:
+            x, y, _ = np.median(xyz, axis=0)
+            if abs(x-.55) < .16 and abs(y-.37) < .11:
+                # Screen against live voxels inside the bin. MTC checks the
+                # open bin geometry and remaining contents again before motion.
+                if not snapshot.world.octomap.octomap.data:
+                    raise RuntimeError("No depth map for bin retrieval")
+                def proxy(obj):
+                    pos = obj.pose.position
+                    return obj.id in ("green_bin", "green_bin_please") or (
+                        obj.id in ("purple_block", "orange_sphere", "red_cube", "blue_cube", "yellow_cylinder")
+                        and np.hypot(pos.x-x, pos.y-y) < .025)
+                snapshot.world.collision_objects = [
+                    obj for obj in snapshot.world.collision_objects if not proxy(obj)]
         self.scene.process_planning_scene_world(snapshot.world)
         table = CollisionObject(id='preview_table')
         table.header.frame_id = 'world'
@@ -139,8 +153,8 @@ class Validator:
             clearance = min(clearance, res.distance)
         return travel, clearance
 
-    def rank(self, candidates, deadline):
-        self.prepare()
+    def rank(self, candidates, deadline, xyz=None):
+        self.prepare(xyz)
         accepted, rejected = [], Counter()
         for pose, score in candidates:
             if monotonic() >= deadline:

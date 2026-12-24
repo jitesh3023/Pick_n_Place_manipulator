@@ -109,6 +109,9 @@ class GraspPreview(Node):
             xyz = xyz[np.isfinite(xyz).all(axis=1)]
             if msg.header.frame_id != "world" or len(xyz) < 50:
                 raise ValueError("Expected at least 50 finite points in world")
+            # Reject arm-sized or elevated segments before generating markers.
+            if np.max(xyz[:, 2]) > .16 or max(np.ptp(xyz[:, :2], axis=0)) > .16:
+                raise ValueError("Expected one small tabletop object. Check the colour and mask.")
             poses, scores, _, _ = self.predict(
                 xyz, self.sampler, planner="diffusion", num_grasps=256, topk_num_grasps=256)
             center = ball_center(xyz)
@@ -131,7 +134,7 @@ class GraspPreview(Node):
             self.latest = {LAYERS[0]: outlines(LAYERS[0], candidates)}
             self.expires = time.monotonic() + 60
             self.refresh()
-            valid = self.validator.rank(candidates, deadline)
+            valid = self.validator.rank(candidates, deadline, xyz)
             # Empty array means screening completed without a selection.
             tcp = PoseArray(header=msg.header)
             if valid:

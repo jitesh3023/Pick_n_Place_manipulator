@@ -135,6 +135,68 @@ def bin_obstacle(height=BIN_HEIGHT):
     return box
 
 
+def cuboid_grasps(block):
+    sx, sy, _ = block.primitives[0].dimensions
+    q = block.pose.orientation
+    yaw = 2 * math.atan2(q.z, q.w) + (math.pi/2 if sy > sx else 0.)
+    span = max(0., max(sx, sy)/2 - .011)
+    for shift in (0., span, -span, .8*span, -.8*span):
+        for flip in (math.pi/2, -math.pi/2, math.pi/2+.18, math.pi/2-.18, math.pi/2+.32, math.pi/2-.32):
+            pose = PoseStamped(header=block.header, pose=copy.deepcopy(block.pose))
+            pose.pose.position.x += shift * math.cos(yaw)
+            pose.pose.position.y += shift * math.sin(yaw)
+            rot = pose.pose.orientation
+            rot.z, rot.w = math.sin((yaw+flip)/2), math.cos((yaw+flip)/2)
+            yield pose
+
+
+def validate_table_depth(points, support_z):
+    visible = points[np.isfinite(points).all(axis=1)
+                     & (abs(points[:, 2]-support_z) < .005)
+                     & (abs(points[:, 0]-.44) < .65) & (abs(points[:, 1]) < .50)]
+    if len(visible) < 500 or np.min(np.ptp(visible[:, :2], axis=0)) < .30:
+        raise RuntimeError("Empty filtered depth and insufficient fresh tabletop depth.")
+
+
+def retrieval_bin(points, target):
+    """Keep the rim, floor and occupied depth cells around the selected object."""
+    box = CollisionObject(id="green_bin")
+    box.header.frame_id = "world"
+    def add(x, y, sx, sy, height):
+        pose = PoseStamped().pose
+        pose.position.x, pose.position.y, pose.position.z = float(x), float(y), float(height/2)
+        box.primitives.append(SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[sx, sy, float(height)]))
+        box.primitive_poses.append(pose)
+
+    # Leave 1 mm clearance beneath the detected object's support surface.
+    add(BIN_X, BIN_Y, BIN_WIDTH, BIN_DEPTH, .009)
+    for sign in (-1, 1):
+        add(BIN_X + sign*(HX+WALL/2), BIN_Y, WALL, BIN_DEPTH, BIN_HEIGHT)
+        add(BIN_X, BIN_Y + sign*(HY+WALL/2), 2*HX, WALL, BIN_HEIGHT)
+    pos, q = target.pose.pose.position, target.pose.pose.orientation
+    yaw = 2 * math.atan2(q.z, q.w)
+    dx, dy = points[:, 0]-pos.x, points[:, 1]-pos.y
+    x = dx*math.cos(yaw) + dy*math.sin(yaw)
+    y = dy*math.cos(yaw) - dx*math.sin(yaw)
+    inside = (abs(points[:, 0]-BIN_X) < HX) & (abs(points[:, 1]-BIN_Y) < HY)
+    if inside.sum() < 100:
+        raise ValueError("Missing depth inside green bin.")
+    selected = ((abs(x) < target.size.x/2+.006) & (abs(y) < target.size.y/2+.006)
+                & (points[:, 2] <= pos.z+target.size.z/2+.004))
+    # The simulated arm is also visible to the overhead depth camera.
+    # Do not turn its silhouette into obstacles or assume hidden cells are free.
+    if np.any(inside & (points[:, 2] >= .25)):
+        raise ValueError("View of bin obstructed. Move the arm home and retry retrieval.")
+    other = points[inside & ~selected & (points[:, 2] > .016)]
+    cells = {}
+    for px, py, z in other:
+        key = (math.floor(px*200), math.floor(py*200))
+        cells[key] = max(cells.get(key, 0.), z)
+    for (i, j), height in cells.items():
+        add((i+.5)/200, (j+.5)/200, .005, .005, height)
+    return box
+
+
 def slug(text):
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
@@ -300,10 +362,13 @@ class PickPlaceNode(Node):
             return
         fresh = threading.Event()
         cutoff = None
+        frames = []
 
         def on_cloud(cloud):
-            if (cutoff is not None and cloud.width and cloud.height and cloud.data
+            if (cutoff is not None and not frames
+                    and cloud.header.frame_id == "scene_camera_optical"
                     and Time.from_msg(cloud.header.stamp).nanoseconds > cutoff):
+                frames.append(bool(cloud.width and cloud.height and cloud.data))
                 fresh.set()
 
         sub = self.create_subscription(PointCloud2, "/camera/depth_pcl_filtered", on_cloud,
@@ -322,9 +387,22 @@ class PickPlaceNode(Node):
         snapshot, err = self._call(self.scene_client, req, 5.)
         if snapshot is None or not snapshot.scene.world.octomap.octomap.data:
             raise RuntimeError(err or "MoveIt OctoMap still empty after depth update.")
+        if not frames[0]:
+            # Known collision geometry can mask every camera return. Require
+            # independent evidence of a live workspace before accepting this.
+            objects, err = self._scene_objects()
+            if not objects or not {"preview_table", "green_bin"}.issubset(objects):
+                raise RuntimeError(err or "Empty filtered depth without table and bin collision geometry.")
+            validate_table_depth(self._bin_points(), self.support_z)
+            self.get_logger().info("Empty filtered frame. Verified raw table depth and scene geometry.")
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
-    def _learned(self, obj, target, plan_only):
+    def _transfer(self, obj, target, plan_only, *, use_graspgenx):
+        obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
+        obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
+        retrieval = obj.endswith(" from the green bin")
+        if retrieval and target not in ("table", "tabletop", "workbench"):
+            return False, "Use the table as the destination for bin retrieval."
         held, joints = self._learned_hand(plan_only)
         clearance_goal = self._clearance_goal(joints)
         if obj == target or slug(obj) in held or slug(target) in held:
@@ -358,6 +436,9 @@ class PickPlaceNode(Node):
                     return False, err if not result else result.message
                 if result.pose.header.frame_id != "world":
                     return False, "Expected world coordinates."
+                if not use_graspgenx:
+                    candidates = None
+                    break
                 selection = selection_for(result.pose.header)
                 if selection is None:
                     return False, f"No matching cloud response for {query}. Check the grasps node."
@@ -377,12 +458,26 @@ class PickPlaceNode(Node):
             if query == target:
                 place = copy.deepcopy(result.pose)
                 place.pose.position.z += size.z/2 + self.place_clearance
+        if retrieval:
+            points = self._bin_points()
+            for tx, ty in [(self.table_x, self.table_y), (.50, -.20), (.32, -.25),
+                           (.66, -.25), (.33, -.08), (.66, -.08)]:
+                region = points[(abs(points[:, 0]-tx) < .07) & (abs(points[:, 1]-ty) < .07)]
+                floor = region[abs(region[:, 2]-self.support_z) < .004]
+                if len(floor) >= 500 and not np.any(region[:, 2] > self.support_z+.01):
+                    place.pose.position.x, place.pose.position.y = tx, ty
+                    self.get_logger().info(f"Clear table area at ({tx}, {ty})")
+                    break
+            else:
+                return False, "Table release area is occupied or obscured. No motion requested."
+            boxes.append(retrieval_bin(points, result))
         place.pose.position.z += size.z/2
-        label = f"GraspGenX {obj} -> {target}"
+        generator = "GraspGenX" if use_graspgenx else "MTC"
+        label = f"{generator} {obj} -> {target}"
         if held:
             label += f" (hypothetical empty hand, excluded {held})"
         self.get_logger().info(label)
-        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal),
+        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval),
                                  destination=target, footprint=(size.x, size.y))
         return ok, f"{label}: {msg}"
 
@@ -395,7 +490,7 @@ class PickPlaceNode(Node):
                 res.message = "Use graspgenx pick the blue cube and place it in the green bin"
                 return res
             try:
-                res.success, res.message = self._learned(match["obj"], match["target"], req.plan_only)
+                res.success, res.message = self._transfer(match["obj"], match["target"], req.plan_only, use_graspgenx=True)
             except Exception as exc:
                 res.message = f"GraspGenX request failed: {exc}"
             return res
@@ -411,6 +506,12 @@ class PickPlaceNode(Node):
                            "the green bin' or 'pick the red cube and put it at 0.5 0.3'")
             return res
         obj_query, target_text = match["obj"], match["target"]
+        if re.search(r" from (?:the )?green bin$", obj_query):
+            try:
+                res.success, res.message = self._transfer(obj_query, target_text, req.plan_only, use_graspgenx=False)
+            except Exception as exc:
+                res.message = f"MTC retrieval failed: {exc}"
+            return res
         self.get_logger().info(f"pick '{obj_query}' -> place on '{target_text}'")
 
         found, err = self._locate(obj_query)
@@ -635,12 +736,22 @@ class PickPlaceNode(Node):
 
         current = stages.CurrentState("current")
         task.add(current)
-        if self.use_detection or bin_drop:
+        retrieval = False
+        if learned:
+            candidates, boxes, held, clearance_goal, retrieval = learned
+        if retrieval:
+            existing, err = self._scene_objects()
+            if existing is None:
+                raise RuntimeError(err)
+            if "green_bin_please" in existing:
+                cleanup = stages.ModifyPlanningScene("replace duplicate bin proxy")
+                cleanup.removeObject("green_bin_please")
+                task.add(cleanup)
+        elif self.use_detection or bin_drop:
             reserve = stages.ModifyPlanningScene("protect bin and contents")
             reserve.addObject(bin_obstacle(bin_height))
             task.add(reserve)
         if learned:
-            candidates, boxes, held, clearance_goal = learned
             if held and not plan_only:
                 raise ValueError("Cannot execute a hypothetical empty-hand plan.")
             for name in held:
@@ -672,7 +783,7 @@ class PickPlaceNode(Node):
             # MTC takes ownership on add(), after which the Python handle is unusable,
             # so generators get their monitored stage before that stage is added.
             open_hand = gripper("open hand", "open")
-            if learned:
+            if learned and candidates is not None:
                 grasps = core.Alternatives("GraspGenX candidates")
                 for rank, tcp in enumerate(candidates, 1):
                     generator = stages.GeneratePose(f"GraspGenX TCP {rank}")
@@ -680,6 +791,16 @@ class PickPlaceNode(Node):
                     generator.setMonitoredStage(open_hand)
                     grasps.add(generator)
                 grasp_frame = hand_frame
+            elif retrieval and obj_id == "purple_block":
+                # Try the two ends as well as the centre when a neighbor
+                # blocks the open fingers. Keep the pads on the long faces.
+                block = next(box for box in boxes if box.id == obj_id)
+                grasps = core.Alternatives("cuboid grasp positions")
+                for index, pose in enumerate(cuboid_grasps(block)):
+                    generator = stages.GeneratePose(f"cuboid grasp {index}")
+                    generator.pose = pose
+                    generator.setMonitoredStage(open_hand)
+                    grasps.add(generator)
             else:
                 grasps = stages.GenerateGraspPose("generate grasp pose")
                 grasps.eef = self.eef
@@ -708,8 +829,8 @@ class PickPlaceNode(Node):
             task.add(connect("move to pick"))
 
             pick = core.SerialContainer("pick object")
-            approach = move_relative("approach", -1.0, (.06,.06) if learned else self.approach)
-            if learned:
+            approach = move_relative("approach", -1.0, (.06,.06) if learned and candidates is not None else self.approach)
+            if learned and candidates is not None:
                 direction = world_dir(1.)
                 direction.header.frame_id = self.hand_frame
                 approach.setDirection(direction)
@@ -731,7 +852,7 @@ class PickPlaceNode(Node):
                 "orange_ball", "orange_sphere") else "close"
             pick.add(gripper("close hand", goal))
             pick.add(attach)
-            pick.add(move_relative("lift", 1.0, self.lift))
+            pick.add(move_relative("lift", 1.0, (.11, .15) if retrieval else self.lift))
             task.add(pick)
 
         if op in ("place", "transfer"):
@@ -792,7 +913,7 @@ class PickPlaceNode(Node):
         if learned:
             self._learned_hand(False)
         ok, msg = self._execute(solution.toMsg())
-        if learned and ok:
+        if learned and candidates is not None and ok:
             return True, "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
 

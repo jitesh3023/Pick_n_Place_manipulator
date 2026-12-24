@@ -144,6 +144,9 @@ def choose_grasp():
 
 
 def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
+    prompt = re.sub(r",?\s+please[.!?]?$", "", prompt.strip(), flags=re.I)
+    if re.search(r"\bpick(?: up)? (?:the )?pick cuboid\b", prompt, re.I):
+        raise ValueError("Did you mean pink cuboid? Please specify the colour.")
     # The default scene has one magenta cuboid, named purple_block.
     prompt = re.sub(r"\b(?:pink|purple|magenta)\s+(?:block|cuboid)\b",
                     "purple block", prompt, flags=re.I)
@@ -151,16 +154,22 @@ def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
         if not re.search(r"\b(place|put|drop|move)\s+", prompt, re.I):
             raise ValueError("GraspGenX needs a destination. Type grasp to select MTC for a hold.")
         prompt = "graspgenx " + prompt
-    if prompt.lower().split(maxsplit=1)[0] == "graspgenx":
+    mtc_retrieval = grasp == "mtc" and re.fullmatch(
+        r"(?:please )?pick(?: up)? .+ from (?:the )?green bin (?:and )?(?:then )?"
+        r"(?:place|put|drop|move) (?:it )?(?:on|onto|to) (?:the )?(?:table|tabletop|workbench)\.?",
+        " ".join(prompt.split()), re.I)
+    if mtc_retrieval or prompt.lower().split(maxsplit=1)[0] == "graspgenx":
+        generator = "MTC" if mtc_retrieval else "GraspGenX"
+        prompt = " ".join(prompt.split())
         execute = mode == "execute"
         if execute:
             before = state(node)
             print("Before", before)
             if before["moveit_attached"] or not abs(before["knuckle_rad"]) < .02:
-                raise RuntimeError("GraspGenX needs an open, empty gripper.")
-            print("A fresh grasp will be planned for the full pick and place.")
+                raise RuntimeError(f"{generator} needs an open, empty gripper.")
+            print(f"{generator} will plan the full pick and place with a fresh grasp.")
             if input("Execute this step in Isaac Sim? [y/N] ").strip().lower() != "y":
-                raise ValueError("Cancelled GraspGenX execution.")
+                raise ValueError(f"Cancelled {generator} execution.")
         from conversation import call
         from ur5e_robotiq_pick_place.srv import PickPlace
         prompt = re.sub(r"\banywhere (?=in(?:to)? (?:the )?green bin[.]?$)", "", prompt, flags=re.I)
@@ -198,7 +207,9 @@ def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
         print(exc)
         return
     corner = bin_corner_steps(text)
-    if corner:
+    if re.fullmatch(r"(?:go |return |move )?(?:to )?home[.]?", text.strip(), re.I):
+        steps = [{"tool": "home"}]
+    elif corner:
         steps = corner
     elif re.fullmatch(r"(?:place|drop) (?:it|the (?:held|holded) (?:item|object|cube)) (?:in|into) (?:the )?green bin[.]?", text.strip().lower()):
         steps = [{"tool": "place", "target": "green bin"}]
