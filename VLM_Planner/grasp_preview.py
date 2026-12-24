@@ -150,6 +150,9 @@ class GraspPreview(Node):
             self.get_logger().info(f"{len(xyz)} points, {len(scores)} proposals, "
                                    f"{len(candidates)} distinct, {len(valid)} passed")
         except (RuntimeError, ValueError, IndexError, KeyError) as exc:
+            # Match the exact request even on rejection so MTC can finish
+            # screening or request fresh perception without a 40 s timeout.
+            self.selected.publish(PoseArray(header=msg.header))
             self.get_logger().error(f"Grasp preview skipped: {exc}")
 
 

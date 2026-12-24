@@ -292,3 +292,56 @@ Object observed on table, expected green bin.
 The live checks were read-only. [Verification tests](../../VLM_Planner/test_verification.py) cover both directions, stale or moving observations, occupied locations and dimension mismatches. All 79 planner tests passed.
 
 To test the integrated path, restart `bash VLM_Planner/plan.sh`, select a generator, type `execute`, request `empty the table into the bin` and confirm one transfer. Preview and cancellation skip verification. The planner returns to preview after the check. Similar objects, occlusion or merged clusters can still make identity uncertain. Automatic repetition belongs to Step 6.
+
+## Step 6 — Close the loop after verified placement
+
+I can now give the goal once. The planner rescans and chooses again after each verified placement. **One confirmation covers the entire goal.** Step 6 replaces the single-transfer stopping point in Steps 4 and 5.
+
+```mermaid
+flowchart TD
+    A["Interpret one goal"] --> B["Observe gripper, RGB and depth"]
+    B --> C{"Fresh scan and expected source inventory?"}
+    C -->|No| S["Stop and return to preview"]
+    C -->|Yes| D{"Source candidates left?"}
+    D -->|No| E["Check a second fresh depth frame and report visibility"]
+    E --> S
+    D -->|Yes| F["Select a matched source object"]
+    F -->|None eligible| S
+    F -->|Preview| G["Plan one transfer without moving"]
+    G --> S
+    F -->|First transfer| H{"Approve the entire goal?"}
+    F -->|Already approved| I
+    H -->|No| S
+    H -->|Yes| I["Plan and execute one transfer"]
+    I -->|Error| S
+    I -->|Trajectory finished| J{"Release and placement verified?"}
+    J -->|No| S
+    J -->|Yes| B
+```
+
+### How I run it
+
+I restart `bash VLM_Planner/plan.sh`, select MTC or GraspGenX, then enter
+
+```text
+preview> execute
+execute> empty the table into the bin
+```
+
+I answer `y` once after reviewing the direction, generator and maximum transfer count. Enter or `n` cancels before any motion. The planner continues after each verified placement without asking again. Approval expires when the goal stops or finishes. For the other direction I use `empty the bin`. The verified count starts at zero for each new goal.
+
+### How the planner checks progress
+
+[goal_loop.py](../../VLM_Planner/goal_loop.py) keeps the original goal and generator. After a successful transfer it discards the selected scan ID. It expects each untouched source cluster to have a unique match within 25 mm of its previous center. Unexpected additions, missing objects or stale timestamps stop the loop. This bounds execution by the initial source count. Each cycle requires an explicit positive verification result. There are no automatic motion retries.
+
+The current scene exposed two perception issues. The fixed robot base produced a small depth cluster, so [depth_inventory.py](../../VLM_Planner/depth_inventory.py) excludes clusters wholly within 75 mm of the base origin. That region is a blind spot. When shadows confuse a description, the planner can try existing shape and colour aliases against the measured dimensions. A new detector response must still match depth before selection.
+
+Before claiming the visible source is clear, the planner requires visible support surface and two fresh depth scans with no source clusters. This only covers detectable objects. Hidden, merged or unusually sized objects can escape detection. Unnamed source clusters prevent a clear result.
+
+### Step 6 live run — Why did the final blue cube time out?
+
+The loop verified the red cube and yellow cylinder, then selected the blue cube. The task service reported “No matching cloud response”. I reproduced the failure using a dry-run detection. The cube pose was correct, but seven of 317 points reached above the 160 mm grasp-cloud limit. The highest was about 600 mm above the table.
+
+[The detector](../../classical/src/ur5e_robotiq_perception/scripts/object_detector.py) now clips red and blue cube points to the fitted, oriented cube with a 3 mm tolerance before publishing. [The grasp node](../../VLM_Planner/grasp_preview.py) also returns an empty pose array with the request header on a rejected cloud. The task service can distinguish that rejection from a missing response and use its existing bounded detection retries.
+
+After restarting vision and grasps, I measured 310 points on the blue cube and seven screened grasps. The GraspGenX preview planned a drop at (0.500, 0.345, 0.165) m with four items already in the bin. I did not execute the transfer. [The rejection test](../../VLM_Planner/tests/test_grasp_timeout.py) checks the matching header and empty result.

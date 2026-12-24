@@ -50,11 +50,8 @@ def transfer_one(node, choice, groups, labels, grasp, execute):
         raise ValueError("Invalid source or destination.")
     instruction = "inventory_transfer " + json.dumps(dict(
         name=name, destination=destination, grasp=grasp, bounds=bounds))
-    print(f"One transfer ({grasp}): {choice['id']} {name} from {source} to {destination}")
+    print(f"Transfer ({grasp}): {choice['id']} {name} from {source} to {destination}")
     if execute:
-        if input("Plan and execute this one transfer in Isaac Sim? [y/N] ").strip().lower() != "y":
-            print("Cancelled. No transfer requested.")
-            return
         before = state(node)
         if before["moveit_attached"] or not abs(before["knuckle_rad"]) < .02:
             raise RuntimeError("One transfer requires an open, empty gripper.")

@@ -41,3 +41,20 @@ class TimeoutTests(unittest.TestCase):
         v = self.validator
         self.assertEqual(v.check(np.eye(4), 0.), 'screening deadline')
         v.ik.call_async.assert_not_called()
+
+
+class CloudRejectionTests(unittest.TestCase):
+    def test_rejected_cloud_returns_matching_empty_selection(self):
+        from grasp_preview import GraspPreview
+        from sensor_msgs_py.point_cloud2 import create_cloud_xyz32
+        from std_msgs.msg import Header
+        header = Header(frame_id="world")
+        header.stamp.sec = 123
+        cloud = create_cloud_xyz32(header, [[.31, .29, .05]] * 310 + [[.38, .17, .60]] * 7)
+        node = Mock()
+        GraspPreview.on_cloud(node, cloud)
+        node.predict.assert_not_called()
+        node.selected.publish.assert_called_once()
+        response = node.selected.publish.call_args.args[0]
+        self.assertEqual(response.header, header)
+        self.assertEqual(len(response.poses), 0)

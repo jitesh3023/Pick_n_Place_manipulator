@@ -1,0 +1,107 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from goal_loop import run_goal
+
+
+def item(x, area="table"):
+    return (area, [x, -.2, .02], [x+.05, -.15, .05])
+
+
+A, B = item(.3), item(.6)
+BIN = ("green bin", [.4, .3, .02], [.45, .35, .06])
+
+
+def scene(groups, stamp):
+    return groups, [["object"] for _ in groups], stamp
+
+
+class GoalLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.confirm = self.enterContext(patch("builtins.input", return_value="y"))
+        for name in ("observe_scene", "transfer_one", "depth_scan"):
+            self.__dict__[name] = self.enterContext(patch("goal_loop." + name))
+        self.goal = dict(task="transfer_all", source="table", destination="green bin")
+        self.infer = Mock(return_value='{"id":"D1"}')
+
+    def run_goal(self, execute=True):
+        return run_goal(None, self.goal, "mtc", execute, self.infer, None)
+
+    def test_two_transfers_with_new_ids(self):
+        self.observe_scene.side_effect = [scene([B, A], 1), scene([A, BIN], 2), scene([BIN], 3)]
+        self.transfer_one.return_value = True
+        self.depth_scan.return_value = ([BIN], 4)
+        self.assertEqual(self.run_goal(), 2)
+        self.confirm.assert_called_once()
+        self.assertEqual(self.transfer_one.call_count, 2)
+        self.assertEqual(self.infer.call_count, 2)
+        self.assertEqual(self.transfer_one.call_args.args[2][0], A)
+
+    def test_preview_cancel_and_unverified_stop(self):
+        self.observe_scene.return_value = scene([A, B], 1)
+        for execute, result in [(False, True), (True, None), (True, False)]:
+            self.transfer_one.reset_mock()
+            self.transfer_one.return_value = result
+            self.assertEqual(self.run_goal(execute), 0)
+            self.transfer_one.assert_called_once()
+            self.assertEqual(self.transfer_one.call_args.args[-1], execute)
+
+    def test_stale_missing_or_no_progress(self):
+        for after in (scene([B], 1), scene([], 2), scene([A, B], 2)):
+            self.transfer_one.reset_mock()
+            self.observe_scene.side_effect = [scene([A, B], 1), after]
+            self.transfer_one.return_value = True
+            with self.assertRaises(RuntimeError):
+                self.run_goal()
+            self.transfer_one.assert_called_once()
+
+    def test_decline_and_new_goal_require_fresh_approval(self):
+        self.observe_scene.return_value = scene([A], 1)
+        self.confirm.side_effect = ["y", "", "n"]
+        self.transfer_one.return_value = False
+        for _ in range(3):
+            self.assertEqual(self.run_goal(), 0)
+        self.assertEqual(self.confirm.call_count, 3)
+        self.transfer_one.assert_called_once()
+
+    def test_no_prompt_in_preview_or_empty_scene(self):
+        self.observe_scene.side_effect = [scene([A], 1), scene([], 2)]
+        self.depth_scan.return_value = ([], 3)
+        self.run_goal(False)
+        self.run_goal()
+        self.confirm.assert_not_called()
+
+    def test_reverse(self):
+        self.goal.update(source="green bin", destination="table")
+        self.observe_scene.side_effect = [scene([BIN], 1), scene([A], 2)]
+        self.transfer_one.return_value = True
+        self.depth_scan.return_value = ([A], 3)
+        self.assertEqual(self.run_goal(), 1)
+        self.assertEqual(self.transfer_one.call_args.args[1]["destination"], "table")
+
+    def test_unnamed_and_inconsistent_empty(self):
+        self.observe_scene.return_value = ([A], [[]], 1)
+        self.assertEqual(self.run_goal(), 0)
+        self.observe_scene.return_value = scene([], 2)
+        self.depth_scan.return_value = ([A], 3)
+        with self.assertRaises(RuntimeError):
+            self.run_goal()
+        self.transfer_one.assert_not_called()
+
+    def test_no_retry_after_error(self):
+        self.observe_scene.return_value = scene([A], 1)
+        self.transfer_one.side_effect = RuntimeError("timeout")
+        with self.assertRaises(RuntimeError):
+            self.run_goal()
+        self.transfer_one.assert_called_once()
+
+
+class AliasTests(unittest.TestCase):
+    def test_alternates_require_observed_description_and_matching_size(self):
+        from goal_loop import alternate_queries
+        queries = alternate_queries("table", [A, BIN], [
+            ("black square with red square", None, None),
+            ("blue rectangular block", None, None),
+            ("black rectangular block", None, None)])
+        self.assertEqual(queries, ["red cube", "blue cube"])
+        self.assertEqual(alternate_queries("table", [A], []), [])

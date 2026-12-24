@@ -335,7 +335,7 @@ def main():
                 continue
             if not sys.argv[1:] and prompt in ("preview", "execute"):
                 mode = prompt
-                print("Confirm each simulated motion." if mode=="execute" else "Preview only.")
+                print("Multi-object goals ask once for the whole goal." if mode=="execute" else "Preview only.")
                 continue
             if prompt == "forget":
                 chat.history.clear()
@@ -350,22 +350,10 @@ def main():
                 with open("/tmp/ur5e-pick-cli.lock","a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if goal is not None:
-                        from inventory import discover, scan, show_inventory
-                        from depth_inventory import depth_scan
-                        from selection import select_next, show_selection
+                        from goal_loop import run_goal
                         mode = "preview"
-                        print("One transfer only. Returning to preview afterward.")
                         print(json.dumps(goal, indent=2))
-                        labels = discover(frame(node), infer)
-                        print("Qwen proposes:", ", ".join(labels) or "no labels")
-                        detections = scan(node, labels) if labels else []
-                        groups = depth_scan(node)
-                        matched = show_inventory(groups, detections)
-                        choice = select_next(goal, groups, matched, infer)
-                        show_selection(choice)
-                        if choice is not None:
-                            from transfer import transfer_one
-                            transfer_one(node, choice, groups, matched, grasp, original_mode == "execute")
+                        run_goal(node, goal, grasp, original_mode == "execute", infer, frame)
                         continue
                     turn(node, chat, prompt, mode, infer, results, grasp)
             except (RuntimeError,ValueError,BlockingIOError) as exc:

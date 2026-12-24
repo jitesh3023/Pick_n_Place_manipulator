@@ -31,3 +31,18 @@ class DepthInventoryTests(unittest.TestCase):
 
     def test_empty_cloud(self):
         self.assertEqual(clusters(np.empty((0, 3))), [])
+
+
+class VisibilityTests(unittest.TestCase):
+    def test_fixed_base_excluded(self):
+        self.assertEqual(clusters(patch(.01, -.045, .055)), [])
+
+    def test_reject_missing_floor_and_blocked_bin(self):
+        from depth_inventory import check_visibility
+        for source in ("table", "green bin"):
+            with self.assertRaises(RuntimeError):
+                check_visibility(patch(.3, .2, .05), source)
+        floor = np.tile(patch(.45, .36, .01), (10, 1))
+        check_visibility(floor, "green bin")
+        with self.assertRaises(RuntimeError):
+            check_visibility(np.vstack([floor, [.46,.37,.4]]), "green bin")

@@ -2,6 +2,8 @@
 
 I use `bash VLM_Planner/plan.sh` from the project root to try Qwen3-VL with the live camera and MoveIt. Choose **1** or press Enter for MTC, or choose **2** for GraspGenX. The session starts in preview mode. Type `grasp` to switch without restarting. The selection applies to preview and execution.
 
+In execute mode, `empty the table into the bin` and `empty the bin` ask for one confirmation per goal. The planner verifies each transfer before continuing automatically. Preview plans only the first transfer.
+
 Try `pick the orange sphere and place it in the green bin` with either generator. MTC asks separately before holding and placing. GraspGenX requires a full pick and place and asks once for the whole trajectory. Use MTC for a standalone hold. Passing commands as shell arguments skips the menu and keeps MTC as the default.
 
 - [How I tested the conversational planner](../Docs/VLM_Planner_Docs/05_conversation.md)

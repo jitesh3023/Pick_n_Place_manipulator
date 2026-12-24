@@ -24,17 +24,10 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(payload["grasp"], "mtc")
         self.assertAlmostEqual(payload["bounds"][0], .2975)
 
-    @patch("builtins.input", return_value="")
-    @patch("transfer.submit")
-    def test_default_cancel(self, submit, confirm):
-        self.run_one(True)
-        submit.assert_not_called()
-
-    @patch("builtins.input", return_value="y")
     @patch("transfer.state", return_value={"moveit_attached": [], "knuckle_rad": .001})
     @patch("transfer.submit")
     @patch("transfer.verify_placement")
-    def test_confirmed_reverse(self, verify, submit, state, confirm):
+    def test_confirmed_reverse(self, verify, submit, state):
         self.choice["destination"] = "table"
         self.groups = [("green bin", [.45,.33,.03], [.545,.375,.055])]
         self.run_one(True, "graspgenx")
@@ -44,10 +37,9 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(state.call_count, 2)
         verify.assert_called_once_with(None, "purple block", "table", self.groups, 0)
 
-    @patch("builtins.input", return_value="y")
     @patch("transfer.state", return_value={"moveit_attached": [], "knuckle_rad": .001})
     @patch("transfer.submit", side_effect=RuntimeError("timeout"))
-    def test_no_retry(self, submit, state, confirm):
+    def test_no_retry(self, submit, state):
         with self.assertRaises(RuntimeError):
             self.run_one(True)
         submit.assert_called_once()

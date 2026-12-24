@@ -1,0 +1,99 @@
+"""Step 6: one approval per goal, one verification per transfer."""
+import math
+
+from conversation import state
+from depth_inventory import depth_scan
+from inventory import detector_name, discover, fuse, scan, show_inventory
+from selection import select_next, show_selection
+from transfer import transfer_one, transfer_query
+from verification import center
+
+
+def alternate_queries(source, groups, detections):
+    """Try existing geometry-based aliases only for unresolved descriptions."""
+    names, _ = fuse(groups, detections)
+    matched = {name for row in names for name in row}
+    tried = {detector_name(name) for name, _, _ in detections}
+    queries = []
+    for (area, lo, hi), row in zip(groups, names):
+        if area != source or row:
+            continue
+        bounds = [*center((area, lo, hi)), hi[2], hi[0]-lo[0], hi[1]-lo[1]]
+        for name, _, _ in detections:
+            if name in matched or name.endswith("(repeated label)"):
+                continue
+            query = transfer_query([name], bounds, area)
+            if query not in tried:
+                queries.append(query)
+                tried.add(query)
+    return queries
+
+
+def observe_scene(node, source, infer, frame):
+    robot = state(node)
+    if robot["moveit_attached"] or not abs(robot["knuckle_rad"]) < .02:
+        raise RuntimeError("Check the gripper before scanning the workspace.")
+    labels = discover(frame(node), infer)
+    print("Qwen proposes:", ", ".join(labels) or "no labels")
+    detections = scan(node, labels) if labels else []
+    groups, stamp = depth_scan(node, source=source, stamped=True)
+    extra = alternate_queries(source, groups, detections)
+    if extra:
+        print("Checking alternate detector labels:", ", ".join(extra))
+        detections.extend(scan(node, extra))
+        groups, stamp = depth_scan(node, source=source, stamped=True)
+    return groups, show_inventory(groups, detections), stamp
+
+
+def check_progress(expected, current):
+    # IDs are local to one frame. Match the untouched objects by position.
+    remaining = list(current)
+    for old in expected:
+        hits = [i for i, new in enumerate(remaining)
+                if math.dist(center(old), center(new)) < .025]
+        if len(hits) != 1:
+            raise RuntimeError("A remaining source object moved or disappeared. Check the scene.")
+        remaining.pop(hits[0])
+    if remaining:
+        raise RuntimeError("Unexpected source objects after transfer. Check the scene.")
+
+
+def run_goal(node, goal, grasp, execute, infer, frame):
+    source = goal["source"]
+    previous_stamp = None
+    expected = None
+    verified = 0
+    while True:
+        groups, labels, stamp = observe_scene(node, source, infer, frame)
+        if previous_stamp is not None and stamp <= previous_stamp:
+            raise RuntimeError("Stale depth scan. Goal completion unverified.")
+        previous_stamp = stamp
+        current = [g for g in groups if g[0] == source]
+        if expected is not None:
+            check_progress(expected, current)
+        print(f"Verified transfers: {verified}. Visible candidates on {source}: {len(current)}.")
+        if not current:
+            # Check again without inferring another motion or assuming hidden objects moved.
+            again, later = depth_scan(node, source=source, stamped=True)
+            if later <= stamp or any(g[0] == source for g in again):
+                raise RuntimeError("Source clearance not confirmed by a second fresh scan.")
+            print(f"No visible depth candidates remain on {source}. Check for hidden objects.")
+            return verified
+        choice = select_next(goal, groups, labels, infer)
+        show_selection(choice)
+        if choice is None:
+            return verified
+        if execute and verified == 0:
+            prompt = (f"Execute the whole goal in Isaac Sim using {grasp} "
+                      f"(up to {len(current)} transfers from {source} to {goal['destination']}, "
+                      "no further prompts)? [y/N] ")
+            if input(prompt).strip().lower() != "y":
+                print("Goal cancelled. No motion requested.")
+                return 0
+        result = transfer_one(node, choice, groups, labels, grasp, execute)
+        if not execute or result is not True:
+            return verified
+        verified += 1
+        picked = int(choice["id"][1:]) - 1
+        expected = [g for i, g in enumerate(groups) if g[0] == source and i != picked]
+        print(f"Verified transfer {verified}. Rescanning before the next decision.")

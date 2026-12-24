@@ -282,6 +282,19 @@ class ObjectDetector(Node):
             if in_bin and (points[:, 2].max() > .14 or max(np.ptp(points[:, :2], axis=0)) > .15):
                 raise ValueError("Expected one small object inside the bin.")
             pose, size = self._validated_box(query, points, support)
+            # SAM may include depth from the arm along a cube edge. Only
+            # publish samples inside the validated oriented cube (+3 mm).
+            if re.sub(r"[^a-z0-9]+", "_", query).strip("_") in ("red_cube", "blue_cube"):
+                pos, q = pose.position, pose.orientation
+                yaw = 2 * math.atan2(q.z, q.w)
+                c, s = math.cos(yaw), math.sin(yaw)
+                dx, dy, dz = (points - [pos.x, pos.y, pos.z]).T
+                keep = ((abs(c*dx + s*dy) <= size.x/2 + .003)
+                        & (abs(c*dy - s*dx) <= size.y/2 + .003)
+                        & (abs(dz) <= size.z/2 + .003))
+                points = points[keep]
+                if len(points) < self.min_points:
+                    raise ValueError("Too few depth samples inside the validated cube.")
         except ValueError as exc:
             self._publish_debug(rgb, res.bbox, query, ok=False)
             res.message = str(exc)
