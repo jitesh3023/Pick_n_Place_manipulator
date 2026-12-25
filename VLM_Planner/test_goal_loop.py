@@ -28,6 +28,15 @@ class GoalLoopTests(unittest.TestCase):
     def run_goal(self, execute=True):
         return run_goal(None, self.goal, "mtc", execute, self.infer, None)
 
+    def test_screening_fallback_only_before_motion(self):
+        from transfer import NoGrasp
+        self.observe_scene.return_value = scene([A, B], 1)
+        self.infer.side_effect = ['{"id":"D1"}', '{"id":"D2"}']
+        self.transfer_one.side_effect = [NoGrasp("blocked"), False]
+        run_goal(None, self.goal, "graspgenx", True, self.infer, None)
+        self.assertEqual([c.args[1]["id"] for c in self.transfer_one.call_args_list], ["D1", "D2"])
+        self.confirm.assert_called_once()
+
     def test_two_transfers_with_new_ids(self):
         self.observe_scene.side_effect = [scene([B, A], 1), scene([A, BIN], 2), scene([BIN], 3)]
         self.transfer_one.return_value = True
@@ -126,3 +135,13 @@ class AliasTests(unittest.TestCase):
             ("black rectangular block", None, None)])
         self.assertEqual(queries, ["red cube", "blue cube"])
         self.assertEqual(alternate_queries("table", [A], []), [])
+
+
+class FallbackTests(unittest.TestCase):
+    def test_only_explicit_no_motion_failures(self):
+        from transfer import no_motion_failure
+        self.assertTrue(no_motion_failure("No valid GraspGenX pose for part after 3 detections. No motion requested."))
+        self.assertTrue(no_motion_failure("GraspGenX part -> table: no complete plan returned (planning budget 90s). No movement requested. Check /tmp/pick-task.log for rejected paths."))
+        for message in ("controller timed out", "Placement unverified", "No matching cloud response",
+                        "GraspGenX part -> table: execution failed"):
+            self.assertFalse(no_motion_failure(message))

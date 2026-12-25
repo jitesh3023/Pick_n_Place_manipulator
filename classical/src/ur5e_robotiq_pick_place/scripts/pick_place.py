@@ -34,7 +34,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import PointCloud2, JointState
 from std_srvs.srv import Empty
 
 from ur5e_robotiq_pick_place.srv import PickPlace
@@ -323,6 +323,8 @@ class PickPlaceNode(Node):
         self.clear_map = self.create_client(Empty, "/clear_octomap", callback_group=io)
         self.received = threading.Condition()
         self.selections = deque(maxlen=8)
+        self.openings = deque(maxlen=8)
+        self.create_subscription(JointState, "/grasp_preopening", self._opening, 8, callback_group=io)
         self.create_subscription(PoseArray, "/grasp_selected_tcp", self._selected, 8, callback_group=io)
         self.detect_client = self.create_client(DetectObject, "/detect_object", callback_group=io)
         self.scene_client = self.create_client(GetPlanningScene, "/get_planning_scene", callback_group=io)
@@ -391,6 +393,14 @@ class PickPlaceNode(Node):
         pose.header.frame_id = obj.header.frame_id
         pose.pose = obj.pose
         return (obj.id, pose, tuple(obj.primitives[0].dimensions[:3])), ""
+
+    def _opening(self, msg):
+        if (msg.name != ["robotiq_85_left_knuckle_joint"] or len(msg.position) != 1
+                or not 0 <= msg.position[0] <= .30):
+            return
+        with self.received:
+            self.openings.append(msg)
+            self.received.notify_all()
 
     def _selected(self, msg):
         with self.received:
@@ -485,6 +495,7 @@ class PickPlaceNode(Node):
         table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.32, 1.02, .045])]
         table.primitive_poses = [PoseStamped().pose]
         boxes = [table]
+        pregrasp = None
         def selection_for(header):
             with self.received:
                 return self.received.wait_for(
@@ -501,6 +512,7 @@ class PickPlaceNode(Node):
             for attempt in range(1, attempts + 1):
                 with self.received:
                     self.selections.clear()
+                    self.openings.clear()
                 result, err = self._call(self.detect_client, DetectObject.Request(query=query, dry_run=True), 60.)
                 if not result or not result.success:
                     return False, err if not result else result.message
@@ -518,6 +530,14 @@ class PickPlaceNode(Node):
                     break
                 candidates = self._valid_tcps(selection, result)
                 if candidates:
+                    with self.received:
+                        opening = self.received.wait_for(
+                            lambda: next((m for m in self.openings if m.header == selection.header), None),
+                            timeout=3.)
+                    if not opening:
+                        return False, "Missing matching GraspGenX opening. No motion requested."
+                    pregrasp = opening.position[0]
+                    self.get_logger().info(f"Screened pregrasp opening {pregrasp:.3f} rad")
                     break
                 self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
             else:
@@ -560,7 +580,7 @@ class PickPlaceNode(Node):
         if held:
             label += f" (hypothetical empty hand, excluded {held})"
         self.get_logger().info(label)
-        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval),
+        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
                                  destination=target, footprint=(size.x, size.y))
         return ok, f"{label}: {msg}"
 
@@ -822,7 +842,7 @@ class PickPlaceNode(Node):
         task.add(current)
         retrieval = False
         if learned:
-            candidates, boxes, held, clearance_goal, retrieval = learned
+            candidates, boxes, held, clearance_goal, retrieval, pregrasp = learned
         settle_ball = retrieval and obj_id in ("orange_sphere", "orange_ball")
         if retrieval:
             existing, err = self._scene_objects()
@@ -867,10 +887,8 @@ class PickPlaceNode(Node):
         if op in ("hold", "transfer"):
             # MTC takes ownership on add(), after which the Python handle is unusable,
             # so generators get their monitored stage before that stage is added.
-            # Reduce the open knuckle span near the bin walls while leaving
-            # clearance on both sides of the 61 mm ball.
-            ball_in_bin = retrieval and candidates is not None and obj_id in ("orange_sphere", "orange_ball")
-            opening = {"robotiq_85_left_knuckle_joint": .19} if ball_in_bin else "open"
+            opening = ({"robotiq_85_left_knuckle_joint": pregrasp}
+                       if learned and candidates is not None else "open")
             open_hand = gripper("open hand", opening)
             if learned and candidates is not None:
                 grasps = core.Alternatives("GraspGenX candidates")

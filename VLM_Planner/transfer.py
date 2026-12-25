@@ -36,11 +36,24 @@ def transfer_query(names, bounds, source):
     return queries.pop()
 
 
+class NoGrasp(RuntimeError):
+    """Screening or planning explicitly stopped before motion."""
+
+
+def no_motion_failure(message):
+    return ((message.startswith("No valid GraspGenX pose for ")
+             and message.endswith("after 3 detections. No motion requested."))
+            or (message.startswith("GraspGenX ") and "no complete plan returned (planning budget " in message
+                and message.endswith("No movement requested. Check /tmp/pick-task.log for rejected paths.")))
+
+
 def submit(node, instruction, plan_only):
     from ur5e_robotiq_pick_place.srv import PickPlace
     request = PickPlace.Request(instruction=instruction, plan_only=plan_only)
     reply = call(node, PickPlace, "/pick_place", request, 900)
     if not reply.success:
+        if no_motion_failure(reply.message):
+            raise NoGrasp(reply.message)
         raise RuntimeError(reply.message)
     print(reply.message)
 

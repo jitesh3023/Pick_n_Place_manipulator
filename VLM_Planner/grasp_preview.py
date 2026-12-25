@@ -10,7 +10,7 @@ import torch
 from geometry_msgs.msg import Point, PoseArray
 from rclpy.node import Node
 from scipy.spatial.transform import Rotation
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import PointCloud2, JointState
 from sensor_msgs_py.point_cloud2 import read_points_numpy
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -77,6 +77,7 @@ class GraspPreview(Node):
         self.lines = wireframe(json.loads((assets / GRIPPER / "config.json").read_text()))
         self.sampler = GraspGenXSampler(cfg, GRIPPER,
                                        assets_dir=str(Path(os.environ["GRASPGENX_ROOT"]) / "assets"))
+        self.opening = self.create_publisher(JointState, "/grasp_preopening", 8)
         self.selected = self.create_publisher(PoseArray, "/grasp_selected_tcp", 1)
         self.validator = Validator()
         self.outputs = {k: self.create_publisher(MarkerArray, "/" + k, 1) for k in LAYERS}
@@ -137,6 +138,8 @@ class GraspPreview(Node):
             # Empty array means screening completed without a selection.
             tcp = PoseArray(header=msg.header)
             if valid:
+                self.opening.publish(JointState(header=msg.header,
+                    name=["robotiq_85_left_knuckle_joint"], position=[self.validator.pregrasp_angle]))
                 for pose, _ in valid[:6]:
                     selected = marker(msg.header, pose, 0, self.lines, LAYERS[2]).pose
                     position = pose[:3, 3] + .150 * pose[:3, 2]

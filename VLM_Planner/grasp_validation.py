@@ -1,5 +1,6 @@
 """Read-only grasp screening in an isolated MoveIt scene."""
 from collections import Counter
+from grasp_geometry import opening_angle, required_opening, support_height
 from time import monotonic
 from tempfile import NamedTemporaryFile
 
@@ -68,9 +69,11 @@ class Validator:
                 urdf.flush()
                 self.model = RobotModel(urdf.name, str(config / 'ur5e_robotiq.srdf'))
         self.scene = PlanningScene(self.model)
+        in_bin = False
         if xyz is not None:
             x, y, _ = np.median(xyz, axis=0)
             if abs(x-.55) < .16 and abs(y-.37) < .11:
+                in_bin = True
                 # Screen against live voxels inside the bin. MTC checks the
                 # open bin geometry and remaining contents again before motion.
                 if not snapshot.world.octomap.octomap.data:
@@ -90,6 +93,18 @@ class Validator:
         table.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[1.32, 1.02, .045])]
         table.primitive_poses = [Pose()]
         self.scene.apply_collision_object(table)
+        if in_bin:
+            # Match the physical walls used by retrieval_bin, with distinct
+            # names so the rejection log identifies the obstructing side.
+            for name, x, y, width, depth in (
+                    ("left", .385, .37, .01, .24), ("right", .715, .37, .01, .24),
+                    ("front", .55, .255, .32, .01), ("back", .55, .485, .32, .01)):
+                wall = CollisionObject(id="bin_wall_" + name)
+                wall.header.frame_id = "world"
+                wall.pose.position.x, wall.pose.position.y, wall.pose.position.z = x, y, .0475
+                wall.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[width, depth, .095])]
+                wall.primitive_poses = [Pose()]
+                self.scene.apply_collision_object(wall)
         self.state = RobotState(self.model)
         self.state.set_to_default_values()
         self.names = self.model.get_joint_model_group(GROUP).active_joint_model_names
@@ -101,6 +116,22 @@ class Validator:
     def positions(self, joints):
         values = dict(zip(joints.name, joints.position))
         return np.array([values[name] for name in self.names])
+
+    def set_opening(self, gap):
+        def set_angle(angle):
+            self.state.set_joint_group_active_positions("gripper", np.array([angle]))
+            self.state.update()
+
+        if not hasattr(self, "separations"):
+            self.separations = []
+            for step in range(61):
+                set_angle(step * .005)
+                left, right = [self.state.get_global_link_transform(
+                    f"robotiq_85_{side}_finger_tip_link")[:3, 3] for side in ("left", "right")]
+                self.separations.append(np.linalg.norm(left - right))
+        angle = opening_angle(gap, self.separations)
+        set_angle(angle)
+        return angle
 
     def check(self, pose, deadline):
         req = GetPositionIK.Request()
@@ -119,6 +150,7 @@ class Validator:
         clearance, travel = .05, 0.
         collision = CollisionRequest()
         collision.distance = True
+        collision.verbose = True
         # Base and TCP axes coincide. Approach 60 mm and retrace the same
         # checked states in reverse for an empty-gripper retreat.
         for offset in np.linspace(.090, .150, 13):
@@ -149,7 +181,7 @@ class Validator:
             res = CollisionResult()
             self.scene.check_collision(collision, res, self.state)
             if res.collision:
-                return 'collision'
+                return f"collision {round((.150-offset)*1000)} mm before TCP"
             clearance = min(clearance, res.distance)
         return travel, clearance
 
@@ -160,12 +192,25 @@ class Validator:
             if monotonic() >= deadline:
                 self.node.get_logger().warning("Screening budget reached, returning completed grasps")
                 break
+            gap = required_opening(pose, xyz) if xyz is not None else .085
+            if gap is None:
+                rejected["insufficient aperture"] += 1
+                continue
+            angle = self.set_opening(gap) if xyz is not None else 0.
             result = self.check(pose, deadline)
             if isinstance(result, str):
                 rejected[result] += 1
                 continue
             travel, clearance = result
             priority = score - .025 * travel + 2 * clearance
-            accepted.append((pose, priority))
+            accepted.append((pose, priority, angle, gap))
         self.node.get_logger().info(f'{len(accepted)} passed, rejected {dict(rejected)}')
-        return sorted(accepted, key=lambda pair: -pair[1])
+        if not accepted:
+            return []
+        accepted.sort(key=lambda item: -item[1])
+        # In clutter prefer the narrowest feasible span, then the best score.
+        winner = min(accepted, key=lambda item: item[3]) if xyz is not None and support_height(xyz) > 0 else accepted[0]
+        self.pregrasp_angle, gap = winner[2:]
+        self.node.get_logger().info(
+            f"Pregrasp needs {gap*1000:.0f} mm, knuckle {self.pregrasp_angle:.3f} rad")
+        return [(pose, score) for pose, score, angle, _ in accepted if angle == self.pregrasp_angle]

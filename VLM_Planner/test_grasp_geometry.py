@@ -49,3 +49,15 @@ class GeometryTests(unittest.TestCase):
                                        [.004, -.003, .035], atol=1e-6)
             np.testing.assert_allclose(pose[:3, 0], self.pose[:3, 0])
             self.assertAlmostEqual(np.linalg.det(pose[:3, :3]), 1.)
+
+    def test_opening_uses_jaw_span_and_clearance(self):
+        from grasp_geometry import required_opening, opening_angle
+        pose = self.pose.copy()
+        pose[:2, 3] = 0.
+        self.assertAlmostEqual(required_opening(pose, self.cloud), .060)
+        self.assertIsNone(required_opening(pose, self.cloud * [2., 1., 1.]))
+        samples = [.135, .130, .125, .120]
+        self.assertAlmostEqual(opening_angle(.078, samples), .005)
+        self.assertEqual(opening_angle(.085, samples), 0.)
+        with self.assertRaises(ValueError):
+            opening_angle(.090, samples)

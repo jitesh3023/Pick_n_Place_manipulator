@@ -5,7 +5,7 @@ from conversation import state
 from depth_inventory import depth_scan
 from inventory import detector_name, discover, fuse, scan, show_inventory
 from selection import select_next, show_selection
-from transfer import MissingObject, transfer_one, transfer_query
+from transfer import MissingObject, NoGrasp, transfer_one, transfer_query
 from verification import center
 
 
@@ -101,7 +101,15 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
                 raise RuntimeError("Source clearance not confirmed by a second fresh scan.")
             print(f"No visible depth candidates remain on {source}. Check for hidden objects.")
             return verified
-        choice = select_next(goal, groups, labels, infer)
+        eligible = labels.copy()
+        # An ambiguous label must not become a fallback motion target.
+        for i, (area, lo, hi) in enumerate(groups):
+            if area == source and labels[i]:
+                try:
+                    transfer_query(labels[i], [*center(groups[i]), hi[2], hi[0]-lo[0], hi[1]-lo[1]], source)
+                except ValueError:
+                    eligible[i] = []
+        choice = select_next(goal, groups, eligible, infer)
         show_selection(choice)
         if choice is None:
             return verified
@@ -112,7 +120,19 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
             if input(prompt).strip().lower() != "y":
                 print("Goal cancelled. No motion requested.")
                 return 0
-        result = transfer_one(node, choice, groups, labels, grasp, execute)
+        while True:
+            try:
+                result = transfer_one(node, choice, groups, labels, grasp, execute)
+                break
+            except NoGrasp as exc:
+                if grasp != "graspgenx":
+                    raise
+                print(exc)
+                eligible[int(choice["id"][1:]) - 1] = []
+                choice = select_next(goal, groups, eligible, infer)
+                if choice is None:
+                    raise RuntimeError("No remaining labeled candidate passed screening. Goal incomplete.") from exc
+                show_selection(choice)
         if not execute:
             return verified
         picked = int(choice["id"][1:]) - 1

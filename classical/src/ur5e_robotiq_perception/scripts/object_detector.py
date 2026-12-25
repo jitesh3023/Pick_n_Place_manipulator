@@ -62,6 +62,24 @@ def quat_to_matrix(q):
     ])
 
 
+def best_colour_box(boxes, colour_mask, minimum, min_pixels=1):
+    """Prefer the strongest colour coverage, retaining detector order on ties."""
+    h, w = colour_mask.shape
+    best = None
+    for x0, y0, x1, y1 in boxes:
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        region = colour_mask[y0:y1, x0:x1]
+        if np.count_nonzero(region) < min_pixels:
+            continue
+        fraction = region.mean()
+        if fraction >= minimum and (best is None or fraction > minimum):
+            best = [x0, y0, x1, y1]
+            minimum = fraction
+    return best
+
+
 class ObjectDetector(Node):
     def __init__(self):
         super().__init__("object_detector")
@@ -207,7 +225,7 @@ class ObjectDetector(Node):
             res.message = f"{self.model_id} found nothing for '{query}'"
             return res
         # A higher scoring box can include a differently coloured support.
-        # Test candidates in score order without weakening the colour threshold.
+        # Compare coverage across proposals before selecting the SAM prompt.
         h, w = depth.shape
         colour_words = [c for c in re.findall(r"[a-z]+", query) if c in COLOURS]
         colour_mask = np.ones((h, w), bool)
@@ -226,22 +244,17 @@ class ObjectDetector(Node):
                        and .65 <= width / height <= 1.55]
             if len(regions) == 1:
                 boxes = [*boxes, regions[0]]
-        for x0, y0, x1, y1 in boxes:
-            x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
-            if x1 <= x0 or y1 <= y0:
-                continue
-            region = colour_mask[y0:y1, x0:x1]
-            if region.mean() >= self.min_colour_fraction:
-                res.bbox = [x0, y0, x1, y1]
-                mask = np.zeros((h, w), bool)
-                mask[y0:y1, x0:x1] = region
-                break
-        else:
+        best = best_colour_box(boxes, colour_mask, self.min_colour_fraction, self.min_points)
+        if best is None:
             if boxes:
                 self._publish_debug(rgb, boxes[0], query, ok=False)
             res.message = f"No valid box for '{query}' passed colour and bounds checks"
             return res
 
+        res.bbox = best
+        x0, y0, x1, y1 = best
+        mask = np.zeros((h, w), bool)
+        mask[y0:y1, x0:x1] = colour_mask[y0:y1, x0:x1]
         if self.use_sam:
             try:
                 segment = self._segment(rgb, res.bbox)

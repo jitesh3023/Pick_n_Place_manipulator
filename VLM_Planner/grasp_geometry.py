@@ -79,3 +79,29 @@ def approach_variants(candidates):
             variant[:3, 2] = approach
             variant[:3, 3] = tip - TCP_LENGTH * approach
             yield variant, score - .02
+
+
+def required_opening(pose, points):
+    """Estimate symmetric opening around this TCP, including 5 mm per pad."""
+    tip = pose[:3, 3] + TCP_LENGTH * pose[:3, 2]
+    jaw = pose[:3, 0]
+    lateral = np.array([-jaw[1], jaw[0], 0.])
+    delta = points - tip
+    patch = delta[abs(delta @ lateral) <= PAD_HALF_WIDTH]
+    if len(patch) < 12:
+        return None
+    extent = np.max(np.abs(patch @ jaw))
+    gap = 2 * extent + .010
+    if not 0 < gap <= .085:
+        return None
+    return min(.085, np.ceil(gap / .005 - 1e-6) * .005)
+
+
+def opening_angle(gap, separations):
+    """Largest sampled joint angle with at least the requested pad gap."""
+    if not 0 < gap <= .085 or not np.all(np.isfinite(separations)):
+        raise ValueError("Invalid gripper opening")
+    widths = .085 + (np.asarray(separations) - separations[0])
+    if not np.all(np.diff(widths) < 0):
+        raise ValueError("Unexpected gripper kinematics")
+    return float(np.flatnonzero(widths >= gap - 1e-9)[-1]) * .005

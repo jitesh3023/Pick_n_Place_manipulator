@@ -17,7 +17,7 @@ class CubeDepth(unittest.TestCase):
         x, y = np.meshgrid(np.linspace(0, width, 20), np.linspace(0, .048, 20))
         points = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, top)))
         points[:15, 2] = .297
-        return ObjectDetector._validated_box(self, "red cube", points)
+        return ObjectDetector._validated_box(self, "red cube", points, self.support_z)
 
     def test_outliers_on_both_supports(self):
         for top in (.05, .07):
