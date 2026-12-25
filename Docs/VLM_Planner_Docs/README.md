@@ -10,3 +10,4 @@ I am continuing from [Module 7 – MTC pick and place](../classical_docs/Module7
 6. [How I added SAM to the object detector](06_sam_integration.md)
 7. [Closed-loop task planning](07_closed_loop_task_planning.md)
 8. [Adaptive gripper opening and clutter-aware grasping](08_adaptive_gripper_opening.md)
+9. [Dual-camera perception](09_dual_camera_perception.md)

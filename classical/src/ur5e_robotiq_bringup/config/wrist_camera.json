@@ -1,0 +1,5 @@
+{
+  "frame": "wrist_camera_optical",
+  "xyz_m": [0.0, 0.09, 0.03],
+  "roll_rad": 0.5235987755982988
+}

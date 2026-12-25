@@ -26,6 +26,10 @@ if not omni.usd.get_context().open_stage(args.usd):
 app.update()
 while is_stage_loading():
     app.update()
+if Path(args.usd).resolve() == DEFAULT_USD.resolve():
+    from wrist_camera import add_wrist_camera
+    add_wrist_camera(omni.usd.get_context().get_stage())
+    print("=== WRIST CAMERA: /wrist_camera ===", flush=True)
 for _ in range(30):
     app.update()
 print(f"=== SCENE LOADED: {args.usd} ===", flush=True)
