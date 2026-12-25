@@ -15,7 +15,7 @@ from sensor_msgs_py.point_cloud2 import read_points_numpy
 from visualization_msgs.msg import Marker, MarkerArray
 
 from grasp_validation import Validator
-from sphere_grasp import ball_center, center_ball_grasps
+from grasp_geometry import approach_variants, refine_grasps, support_height
 
 LAYERS = ("grasp_candidates", "grasp_candidates_valid", "grasp_selected")
 GRIPPER = "robotiq_2f_85"
@@ -114,14 +114,13 @@ class GraspPreview(Node):
                 raise ValueError("Expected one small tabletop object. Check the colour and mask.")
             poses, scores, _, _ = self.predict(
                 xyz, self.sampler, planner="diffusion", num_grasps=256, topk_num_grasps=256)
-            center = ball_center(xyz)
-            if center is not None:
-                self.get_logger().info(f"Centering sphere grasps at {center.tolist()}")
-                poses = center_ball_grasps(poses, center)
-            # The approach axis is local +Z in world coordinates. Give
-            # overhead poses first access to the bounded IK screening budget.
+            support = support_height(xyz)
+            poses = refine_grasps(poses, xyz, support)
+            if not np.isfinite(poses).all(axis=(1, 2)).any():
+                raise ValueError("No overhead grasp with sufficient visible contact and clearance")
             candidates = list(ranked(poses, scores, limit=len(scores)))
-            candidates.sort(key=lambda item: item[0][2, 2] > -.85)
+            if support > 0:
+                candidates += list(approach_variants(candidates))
             candidates = candidates[:48]
             if not candidates:
                 raise ValueError("No finite candidates")

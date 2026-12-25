@@ -1,5 +1,6 @@
 """Small typed tool boundary for the Isaac Sim conversation."""
 import json
+import time
 import re
 from collections import deque
 from preview import MAX_MOVE_MM
@@ -116,7 +117,18 @@ def call(node, service, name, request, seconds):
         if not client.wait_for_service(timeout_sec=4):
             raise RuntimeError(name + " unavailable")
         f = client.call_async(request)
-        rclpy.spin_until_future_complete(node,f,timeout_sec=seconds)
+        if name == "/pick_place":
+            deadline = time.monotonic() + seconds
+            while rclpy.ok() and not f.done():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                rclpy.spin_until_future_complete(node, f, timeout_sec=min(2., remaining))
+                if not f.done() and not client.service_is_ready() and not client.wait_for_service(timeout_sec=3.):
+                    f.cancel()
+                    raise SystemExit("/pick_place disappeared. Check /tmp/pick-task.log and any in-flight motion before retrying.")
+        else:
+            rclpy.spin_until_future_complete(node,f,timeout_sec=seconds)
         if not f.done():
             f.cancel()
             if name in ("/get_planning_scene", "/compute_fk"):

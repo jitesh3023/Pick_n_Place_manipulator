@@ -68,34 +68,44 @@ class RefreshTests(unittest.TestCase):
             PickPlaceNode._refresh_grasp_map(node, held, {"robotiq_85_left_knuckle_joint": angle})
         node._call.assert_not_called()
 
-    def test_clear_failure_stops_and_unsubscribes(self):
+    def test_clear_failure_stops_before_depth_wait(self):
         node = Mock()
         node._call.return_value = (None, "clear failed")
         with self.assertRaisesRegex(RuntimeError, "clear failed"):
             PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
-        node.destroy_subscription.assert_called_once_with(node.create_subscription.return_value)
+        node.filtered_depth.after.assert_not_called()
 
     def test_stale_cloud_stops_before_planning(self):
-        from unittest.mock import patch
         node = Mock()
         node._call.return_value = (Mock(), "")
-        with patch("pick_place.threading.Event") as event:
-            event.return_value.wait.return_value = False
-            with self.assertRaisesRegex(RuntimeError, "No fresh filtered depth"):
-                PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
-        node.destroy_subscription.assert_called_once()
+        node.filtered_depth.after.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "No fresh filtered depth"):
+            PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
+        node.destroy_subscription.assert_not_called()
         node._call.assert_called_once()
 
     def test_empty_map_stops_before_planning(self):
-        from unittest.mock import patch
         node = Mock()
         snapshot = Mock()
         snapshot.scene.world.octomap.octomap.data = []
         node._call.side_effect = [(Mock(), ""), (snapshot, "")]
-        with patch("pick_place.threading.Event") as event:
-            event.return_value.wait.return_value = True
-            with self.assertRaisesRegex(RuntimeError, "OctoMap still empty"):
-                PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
+        with self.assertRaisesRegex(RuntimeError, "OctoMap still empty"):
+            PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
+
+    def test_reuse_subscription_and_require_new_stamp(self):
+        from pick_place import DepthStream, PointCloud2
+        from unittest.mock import patch
+        node = Mock()
+        stream = DepthStream(node, "/depth", Mock())
+        msg = PointCloud2()
+        msg.header.frame_id = "scene_camera_optical"
+        msg.header.stamp.nanosec = 15
+        with patch.object(stream.condition, "wait_for", side_effect=lambda *_: stream.receive(msg)):
+            self.assertIs(stream.after(14, 1.), msg)
+            self.assertIsNone(stream.after(15, 1.))
+            self.assertIsNone(stream.after(16, 1.))
+        node.create_subscription.assert_called_once()
+        node.destroy_subscription.assert_not_called()
 
 
 class CornerTests(unittest.TestCase):

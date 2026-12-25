@@ -348,9 +348,9 @@ After restarting vision and grasps, I measured 310 points on the blue cube and s
 
 ### Step 6 live run — Retrieving the orange sphere near a corner
 
-With all five objects inside the green bin, the first three GraspGenX batches rejected all 144 screened candidates. [sphere_grasp.py](../../VLM_Planner/sphere_grasp.py) expected the 61 mm ball center at 30.5 mm above world zero. Inside the bin the 10 mm floor raises that center to 40.5 mm. Using the correct support restored the centered grasps.
+With all five objects inside the green bin, the first three GraspGenX batches rejected all 144 screened candidates. The former sphere-specific refinement expected the 61 mm ball center at 30.5 mm above world zero. Inside the bin the 10 mm floor raises that center to 40.5 mm. Using the correct support restored the centered grasps.
 
-MTC then rejected the vertical approaches because the open gripper hit a wall. For this GraspGenX retrieval, [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) starts the approach at a 0.19 rad knuckle angle and models the ball as a sphere. It keeps the screened candidates and adds tilted alternatives around the relevant bin diagonal. The alternatives preserve the seed TCP position and keep the jaws level. MTC checks them against the bin and nearby contents.
+MTC then rejected the vertical approaches because the open gripper hit a wall. For this GraspGenX retrieval, [pick_place.py](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) starts the approach at a 0.19 rad knuckle angle and models the ball as a sphere. At that stage it kept the screened candidates and added tilted alternatives around the relevant bin diagonal. The alternatives preserve the seed TCP position and keep the jaws level. MTC checks them against the bin and nearby contents.
 
 Two sphere-to-table previews produced complete plans. The final run screened 10 valid candidates. I restarted only the grasps and task services. No physical retrieval was attempted, so grip retention during the angled lift still needs testing.
 
@@ -383,3 +383,36 @@ flowchart TD
 ### Step 7 follow-up — choosing a table spot after an unverified release
 
 The camera saw clear tabletop at (0.50, −0.20) m while MoveIt still tracked the orange sphere there. MTC rejected all 16 red cube placement poses. For bin retrieval, both grasp generators now skip table patches overlapping tracked world-frame boxes or spheres, then check fresh depth at the remaining sites. The planner keeps the collision objects and all MTC checks. If no site passes, it stops before motion. A missing sphere remains unverified.
+
+### Step 7 follow-up — missed tabletop cube pickup
+
+A completed trajectory can leave the object at its source. The loop stops when fresh RGB and depth show the cube still on the table. A subsequent blue cube preview showed fingertip targets 27–38 mm above the table, above the 25 mm cube center. The original contact was not recorded.
+
+The initial cube-only fix used a 15 mm fingertip target. The shared method below supersedes both that fix and the earlier sphere-only grasp refinement.
+
+### Step 8 — Geometry-based GraspGenX refinement
+
+```mermaid
+flowchart TD
+    A[Segmented world XYZ cloud] --> B[GraspGenX proposals]
+    B --> C[Project visible points along each proposed jaw direction]
+    C --> D[Find local span and height above the support]
+    D --> E{Enough visible material and jaw clearance?}
+    E -->|No| F[Reject proposal]
+    E -->|Yes| G[Center and level fingertips]
+    G --> H[Include alternative approach angles inside the bin]
+    H --> I[Rank and check IK and collisions]
+    I --> J[MTC plans with screened poses only]
+```
+
+[grasp_geometry.py](../../VLM_Planner/grasp_geometry.py) receives points and poses without object labels. The table and bin floor are known planes at 0 and 10 mm in this scene. In a 20 mm strip near each proposed grasp, the planner estimates the visible span along the jaw direction and checks for depth samples across six sections. It rejects spans over 79 mm to leave 3 mm per side within the 85 mm opening. It uses the 98th percentile of local heights to reduce sensitivity to isolated high points.
+
+The fingertip height is the support height plus the larger of 18 mm and half the measured height minus 10 mm. The 18 mm clearance and 10 mm pad offset are shared gripper settings. A grasp must still reach at least 5 mm below the visible top. These estimates assume the object rests directly on the support. A top view cannot establish hidden side contacts, stacked geometry, or grip stability.
+
+[grasp_preview.py](../../VLM_Planner/grasp_preview.py) screens the refined poses and bin approach variants before passing them to MTC. The task node no longer appends sphere-specific poses afterward. Detector checks, MTC-only grasps, gripper commands and placement rules are separate and may still use object labels.
+
+[Tests](../../VLM_Planner/test_grasp_geometry.py) cover varied heights and supports, tilted approaches, curved surfaces, gaps, excessive spans and invalid proposals. In a live dry run, five blue cube poses passed at 18 mm. The four objects in the bin produced 110 collision rejections and no accepted poses. These checks used the current planning scene without a reset. No pickup or full trajectory was tested.
+
+### Step 8 follow-up — task service disappeared during a transfer
+
+The task process exited with ROS InvalidHandle after the OctoMap refresh. Its executor was adding an event handler to the wait set during subscription teardown. The task now keeps both depth subscriptions alive for the node lifetime and waits for a newer camera stamp on every request. The CLI checks for loss of the service while waiting for a reply. It never resends a pending transfer. Losing a reply does not cancel any motion already underway. Inspect Isaac and /tmp/pick-task.log before starting a new goal.

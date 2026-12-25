@@ -156,24 +156,6 @@ def add_release_pause(solution):
     raise RuntimeError("Missing sphere release trajectory. No motion requested.")
 
 
-def bin_ball_grasps(seed):
-    """Tilt a screened sphere TCP about the jaw axis to clear the bin corner."""
-    pos = seed.pose.position
-    diagonal = -45 if (pos.x-BIN_X)*(pos.y-BIN_Y) >= 0 else 45
-    for offset in (0, 180, 10, -10, 170, 190):
-        half_yaw = math.radians(diagonal + offset)/2
-        for tilt in (10, 18, 25, -10, -18, -25):
-            tcp = copy.deepcopy(seed)
-            q = tcp.pose.orientation
-            # Rz(yaw) Rx(180 + tilt) keeps both fingertips at equal height.
-            half_roll = math.radians(180 + tilt)/2
-            q.x = math.cos(half_yaw)*math.sin(half_roll)
-            q.y = math.sin(half_yaw)*math.sin(half_roll)
-            q.z = math.sin(half_yaw)*math.cos(half_roll)
-            q.w = math.cos(half_yaw)*math.cos(half_roll)
-            yield tcp
-
-
 def cuboid_grasps(block):
     sx, sy, _ = block.primitives[0].dimensions
     q = block.pose.orientation
@@ -276,6 +258,34 @@ def slug(text):
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
+class DepthStream:
+    """Keep a stable subscription while the multithreaded executor spins."""
+    def __init__(self, node, topic, group):
+        self.condition = threading.Condition()
+        self.frame = None
+        self.cutoff = None
+        self.subscription = node.create_subscription(
+            PointCloud2, topic, self.receive, qos_profile_sensor_data, callback_group=group)
+
+    def receive(self, msg):
+        with self.condition:
+            if (self.cutoff is not None and self.frame is None
+                    and msg.header.frame_id == "scene_camera_optical"
+                    and Time.from_msg(msg.header.stamp).nanoseconds > self.cutoff):
+                self.frame = msg
+                self.condition.notify_all()
+
+    def after(self, cutoff, timeout):
+        # PickPlace requests are serialized by their callback group.
+        with self.condition:
+            self.cutoff = cutoff
+            try:
+                self.condition.wait_for(lambda: self.frame is not None, timeout)
+                return self.frame
+            finally:
+                self.frame = self.cutoff = None
+
+
 class PickPlaceNode(Node):
     def __init__(self, mtc_node):
         super().__init__("pick_place")
@@ -308,7 +318,8 @@ class PickPlaceNode(Node):
         self.task = None  # keep the last task alive so RViz can still show it
 
         io = ReentrantCallbackGroup()
-        self.io = io
+        self.filtered_depth = DepthStream(self, "/camera/depth_pcl_filtered", io)
+        self.raw_depth = DepthStream(self, "/camera/depth_pcl", io)
         self.clear_map = self.create_client(Empty, "/clear_octomap", callback_group=io)
         self.received = threading.Condition()
         self.selections = deque(maxlen=8)
@@ -435,34 +446,18 @@ class PickPlaceNode(Node):
         if (not self.use_detection or not self.get_parameter("use_sim_time").value
                 or held or not abs(joints.get("robotiq_85_left_knuckle_joint", math.inf)) < .02):
             return
-        fresh = threading.Event()
-        cutoff = None
-        frames = []
-
-        def on_cloud(cloud):
-            if (cutoff is not None and not frames
-                    and cloud.header.frame_id == "scene_camera_optical"
-                    and Time.from_msg(cloud.header.stamp).nanoseconds > cutoff):
-                frames.append(bool(cloud.width and cloud.height and cloud.data))
-                fresh.set()
-
-        sub = self.create_subscription(PointCloud2, "/camera/depth_pcl_filtered", on_cloud,
-                                       qos_profile_sensor_data, callback_group=self.io)
-        try:
-            reply, err = self._call(self.clear_map, Empty.Request(), 5.)
-            if reply is None:
-                raise RuntimeError(err)
-            cutoff = self.get_clock().now().nanoseconds
-            if not fresh.wait(12.):
-                raise RuntimeError("No fresh filtered depth after OctoMap reset. Check Isaac playback.")
-        finally:
-            self.destroy_subscription(sub)
+        reply, err = self._call(self.clear_map, Empty.Request(), 5.)
+        if reply is None:
+            raise RuntimeError(err)
+        cloud = self.filtered_depth.after(self.get_clock().now().nanoseconds, 12.)
+        if cloud is None:
+            raise RuntimeError("No fresh filtered depth after OctoMap reset. Check Isaac playback.")
         req = GetPlanningScene.Request()
         req.components.components = PlanningSceneComponents.OCTOMAP
         snapshot, err = self._call(self.scene_client, req, 5.)
         if snapshot is None or not snapshot.scene.world.octomap.octomap.data:
             raise RuntimeError(err or "MoveIt OctoMap still empty after depth update.")
-        if not frames[0]:
+        if not (cloud.width and cloud.height and cloud.data):
             # Known collision geometry can mask every camera return. Require
             # independent evidence of a live workspace before accepting this.
             objects, err = self._scene_objects()
@@ -522,8 +517,6 @@ class PickPlaceNode(Node):
                 if query == target:
                     break
                 candidates = self._valid_tcps(selection, result)
-                if candidates and retrieval and result.object_id in ("orange_ball", "orange_sphere"):
-                    candidates.extend(bin_ball_grasps(candidates[0]))
                 if candidates:
                     break
                 self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
@@ -698,25 +691,11 @@ class PickPlaceNode(Node):
     def _bin_points(self):
         # The fixed Isaac overhead camera has translation (.5, 0, 1.5)
         # and a 180 degree rotation around X relative to world.
-        ready = threading.Event()
-        frames = []
-        start = self.get_clock().now().nanoseconds
-
-        def receive(msg):
-            if (not frames and msg.header.frame_id == "scene_camera_optical"
-                    and Time.from_msg(msg.header.stamp).nanoseconds > start):
-                frames.append(msg)
-                ready.set()
-
-        sub = self.create_subscription(PointCloud2, "/camera/depth_pcl", receive,
-                                       qos_profile_sensor_data, callback_group=self.io)
-        try:
-            if not ready.wait(10.):
-                raise ValueError("No fresh overhead depth cloud to check the bin.")
-            xyz = read_points_numpy(frames[0], field_names=["x", "y", "z"]).reshape(-1, 3)
-            return xyz * [1., -1., -1.] + [.5, 0., 1.5]
-        finally:
-            self.destroy_subscription(sub)
+        cloud = self.raw_depth.after(self.get_clock().now().nanoseconds, 10.)
+        if cloud is None:
+            raise ValueError("No fresh overhead depth cloud to check the bin.")
+        xyz = read_points_numpy(cloud, field_names=["x", "y", "z"]).reshape(-1, 3)
+        return xyz * [1., -1., -1.] + [.5, 0., 1.5]
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
                   destination=None, footprint=None):
