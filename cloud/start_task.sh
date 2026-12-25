@@ -16,7 +16,8 @@ case "$1" in
   motion) exec ros2 launch ur5e_robotiq_moveit_config moveit.launch.py sim:=isaac rviz:=false ;;
   vision) export PICK_VLM="${PICK_VLM:-IDEA-Research/grounding-dino-tiny}"
           exec ros2 launch ur5e_robotiq_perception perception.launch.py python:=/workspace/envs/pick/bin/python ;;
-  task) exec ros2 launch ur5e_robotiq_pick_place pick_place.launch.py sim:=isaac ;;
+  task) export PYTHONPATH="$PWD/../VLM_Planner:$PYTHONPATH"
+        exec ros2 launch ur5e_robotiq_pick_place pick_place.launch.py sim:=isaac ;;
   plan|execute)
     only=true
     if [[ $1 == execute ]]; then only=false; fi

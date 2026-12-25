@@ -16,6 +16,17 @@ class TimeoutTests(unittest.TestCase):
         self.validator.names = ['joint']
         self.validator.current = np.zeros(1)
 
+    @patch("grasp_validation.required_opening", return_value=.060)
+    def test_table_collision_rescreens_at_full_opening(self, opening):
+        v = self.validator
+        v.set_opening = Mock(side_effect=[.25, 0.])
+        v.check = Mock(side_effect=["collision 25 mm before TCP", (1., .03)])
+        accepted = v.rank([(np.eye(4), .9)], float("inf"), np.zeros((50, 3)))
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual(v.check.call_count, 2)
+        v.set_opening.assert_called_with(.085)
+        self.assertEqual(v.pregrasp_angle, 0.)
+
     def test_timeout_discards_only_failed_pose(self):
         v = self.validator
         future = v.ik.call_async.return_value

@@ -198,6 +198,13 @@ class Validator:
                 continue
             angle = self.set_opening(gap) if xyz is not None else 0.
             result = self.check(pose, deadline)
+            # Recheck the entire approach at full opening if a tight gap
+            # collides on the table. Never waive an OctoMap collision.
+            if (isinstance(result, str) and result.startswith("collision") and gap < .085
+                    and xyz is not None and support_height(xyz) == 0 and monotonic() < deadline):
+                gap = .085
+                angle = self.set_opening(gap)
+                result = self.check(pose, deadline)
             if isinstance(result, str):
                 rejected[result] += 1
                 continue

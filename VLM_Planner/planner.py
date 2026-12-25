@@ -193,6 +193,14 @@ def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
             print(f"{generator} will plan the full pick and place with a fresh grasp.")
             if input("Execute this step in Isaac Sim? [y/N] ").strip().lower() != "y":
                 raise ValueError(f"Cancelled {generator} execution.")
+        if not execute and not mtc_retrieval:
+            match = re.match(
+                r"graspgenx (?:please )?pick (?:up )?(?:the |a )?(.+?) "
+                r"(?:from (?:the )?green bin )?(?:and )?(?:then )?(?:place|put|drop|move) ",
+                prompt, re.I)
+            if match:
+                from wrist_refinement import preview_wrist
+                preview_wrist(node, name=match[1].lower())
         from conversation import call
         from ur5e_robotiq_pick_place.srv import PickPlace
         prompt = re.sub(r"\banywhere (?=in(?:to)? (?:the )?green bin[.]?$)", "", prompt, flags=re.I)

@@ -63,13 +63,13 @@ def check_visibility(world, source):
 
 
 def depth_scan(node, *, stamped=False, source=None):
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import QoSProfile
     from rclpy.wait_for_message import wait_for_message
     from sensor_msgs.msg import PointCloud2
     from sensor_msgs_py.point_cloud2 import read_points_numpy
 
     ok, msg = wait_for_message(PointCloud2, node, "/camera/depth_pcl",
-                               qos_profile=qos_profile_sensor_data, time_to_wait=6)
+                               qos_profile=QoSProfile(depth=1), time_to_wait=6)
     if not ok or not msg.width or msg.header.frame_id != "scene_camera_optical":
         raise RuntimeError("Expected a live overhead depth cloud.")
     xyz = read_points_numpy(msg, field_names=["x", "y", "z"]).reshape(-1, 3)

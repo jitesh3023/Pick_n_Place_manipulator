@@ -74,6 +74,9 @@ def transfer_one(node, choice, groups, labels, grasp, execute):
         before = state(node)
         if before["moveit_attached"] or not abs(before["knuckle_rad"]) < .02:
             raise RuntimeError("One transfer requires an open, empty gripper.")
+    if not execute and grasp == "graspgenx":
+        from wrist_refinement import preview_wrist
+        preview_wrist(node, bounds=bounds)
     submit(node, instruction, plan_only=not execute)
     if execute:
         after = state(node)

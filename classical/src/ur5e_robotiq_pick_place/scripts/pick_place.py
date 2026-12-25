@@ -27,7 +27,7 @@ from geometry_msgs.msg import PoseArray, PoseStamped, Vector3Stamped
 from moveit.task_constructor import core, stages
 from moveit_msgs.msg import MoveItErrorCodes, PlanningSceneComponents
 from moveit_task_constructor_msgs.action import ExecuteTaskSolution
-from moveit_msgs.srv import GetPlanningScene
+from moveit_msgs.srv import GetPlanningScene, GetPositionFK
 from rclpy.action import ActionClient
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -134,6 +134,36 @@ def bin_obstacle(height=BIN_HEIGHT):
     box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[BIN_WIDTH, BIN_DEPTH, height])]
     box.primitive_poses = [PoseStamped().pose]
     return box
+
+
+KNUCKLE = "robotiq_85_left_knuckle_joint"
+
+
+def approach_index(solution):
+    """Find the final arm-only approach before closing, without fixed stage IDs."""
+    moves = [(i, sub.trajectory.joint_trajectory) for i, sub in enumerate(solution.sub_trajectory)
+             if sub.trajectory.joint_trajectory.points]
+    for k, (i, joint) in enumerate(moves):
+        if (list(joint.joint_names) == [KNUCKLE] and joint.points[-1].positions[0] > .31
+                and k >= 2):
+            index, approach = moves[k-1]
+            if (len(approach.joint_names) == 6 and KNUCKLE not in approach.joint_names
+                    and len(approach.points) >= 2 and
+                    set(approach.joint_names).issubset(moves[k-2][1].joint_names)):
+                return index
+    return None
+
+
+def target_bounds(obj):
+    p, q = obj.pose.position, obj.pose.orientation
+    primitive = obj.primitives[0]
+    if primitive.type == SolidPrimitive.SPHERE:
+        sx = sy = sz = 2 * primitive.dimensions[0]
+    else:
+        sx, sy, sz = primitive.dimensions
+    yaw = 2 * math.atan2(q.z, q.w)
+    c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+    return [p.x, p.y, p.z + sz/2, sx*c + sy*s, sy*c + sx*s]
 
 
 def add_release_pause(solution):
@@ -260,12 +290,12 @@ def slug(text):
 
 class DepthStream:
     """Keep a stable subscription while the multithreaded executor spins."""
-    def __init__(self, node, topic, group):
+    def __init__(self, node, topic, group, qos=qos_profile_sensor_data):
         self.condition = threading.Condition()
         self.frame = None
         self.cutoff = None
         self.subscription = node.create_subscription(
-            PointCloud2, topic, self.receive, qos_profile_sensor_data, callback_group=group)
+            PointCloud2, topic, self.receive, qos, callback_group=group)
 
     def receive(self, msg):
         with self.condition:
@@ -319,7 +349,8 @@ class PickPlaceNode(Node):
 
         io = ReentrantCallbackGroup()
         self.filtered_depth = DepthStream(self, "/camera/depth_pcl_filtered", io)
-        self.raw_depth = DepthStream(self, "/camera/depth_pcl", io)
+        # Isaac publishes reliable raw clouds. MoveIt filtered clouds are best effort.
+        self.raw_depth = DepthStream(self, "/camera/depth_pcl", io, qos=1)
         self.clear_map = self.create_client(Empty, "/clear_octomap", callback_group=io)
         self.received = threading.Condition()
         self.selections = deque(maxlen=8)
@@ -327,6 +358,7 @@ class PickPlaceNode(Node):
         self.create_subscription(JointState, "/grasp_preopening", self._opening, 8, callback_group=io)
         self.create_subscription(PoseArray, "/grasp_selected_tcp", self._selected, 8, callback_group=io)
         self.detect_client = self.create_client(DetectObject, "/detect_object", callback_group=io)
+        self.fk_client = self.create_client(GetPositionFK, "/compute_fk", callback_group=io)
         self.scene_client = self.create_client(GetPlanningScene, "/get_planning_scene", callback_group=io)
         self.execute_client = ActionClient(self, ExecuteTaskSolution, "/execute_task_solution", callback_group=io)
         self.create_service(PickPlace, "/pick_place", self._on_request,
@@ -459,7 +491,8 @@ class PickPlaceNode(Node):
         reply, err = self._call(self.clear_map, Empty.Request(), 5.)
         if reply is None:
             raise RuntimeError(err)
-        cloud = self.filtered_depth.after(self.get_clock().now().nanoseconds, 12.)
+        # The filtered stream is throttled in simulation time, but this wait uses wall time.
+        cloud = self.filtered_depth.after(self.get_clock().now().nanoseconds, 30.)
         if cloud is None:
             raise RuntimeError("No fresh filtered depth after OctoMap reset. Check Isaac playback.")
         req = GetPlanningScene.Request()
@@ -776,7 +809,7 @@ class PickPlaceNode(Node):
                        "No movement requested. Check /tmp/pick-task.log for rejected paths.")
 
     def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,
-                   bin_height, remaining):
+                   bin_height, remaining, *, resume=False):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -923,7 +956,7 @@ class PickPlaceNode(Node):
                 place_gen.setMonitoredStage(attach)
             task.add(open_hand)
 
-            if learned:
+            if learned and not resume:
                 if clearance_goal is not None:
                     raise_arm = stages.MoveTo("clear tabletop", joint_planner)
                     raise_arm.group = self.arm
@@ -1037,14 +1070,83 @@ class PickPlaceNode(Node):
         trajectory = solution.toMsg()
         if settle_ball:
             add_release_pause(trajectory)
+        if resume:
+            # Return a validated replacement only. The outer call owns execution.
+            return True, trajectory
+        staged = learned and candidates is not None and op == "transfer"
+        index = approach_index(trajectory) if staged else None
         if plan_only:
-            return True, "planned, not executed"
+            detail = " (wrist checkpoint available)" if index is not None else ""
+            return True, "planned, not executed" + detail
         if learned:
             self._learned_hand(False)
-        ok, msg = self._execute(trajectory)
-        if learned and candidates is not None and ok:
-            return True, "GraspGenX trajectory completed. Physical placement unverified."
+        note = ""
+        if index is not None:
+            def replan(candidate):
+                refined = ([candidate], boxes, [], None, retrieval, pregrasp)
+                return self._plan_task(obj_id, obj_height, place_pose, True, op, refined,
+                                       bin_drop, bin_height, min(remaining, 30.), resume=True)
+
+            target = next(box for box in boxes if box.id == obj_id)
+            ok, note = self._staged_transfer(trajectory, index, target, pregrasp, replan)
+            if not ok:
+                return False, note
+        else:
+            ok, msg = self._execute(trajectory)
+        if staged and ok:
+            return True, note + "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
+
+    def _check_pause(self, approach, opening):
+        held, joints = self._learned_hand(plan_only=True)
+        if (held or not abs(joints.get(KNUCKLE, math.inf) - opening) < .025
+                or not all(abs(joints.get(name, math.inf) - value) < .015
+                           for name, value in zip(approach.joint_names, approach.points[0].positions))):
+            raise RuntimeError("Unexpected pre-grasp state. Check the arm before continuing.")
+
+    def _staged_transfer(self, trajectory, index, target, opening, replan):
+        # Execute only the already planned prefix. Keep the original checked
+        # approach and all later scene transitions intact as the fallback.
+        approach = trajectory.sub_trajectory[index].trajectory.joint_trajectory
+        prefix = copy.copy(trajectory)
+        prefix.sub_trajectory = trajectory.sub_trajectory[:index]
+        prefix.sub_solution = []
+        ok, msg = self._execute(prefix)
+        if not ok:
+            return False, "Pre-grasp motion failed: " + msg
+        self.get_logger().info("Paused before approach. Checking optional wrist depth.")
+        self._check_pause(approach, opening)
+        suffix = copy.copy(trajectory)
+        suffix.sub_trajectory = trajectory.sub_trajectory[index:]
+        suffix.sub_solution = []
+        try:
+            from wrist_refinement import capture_closeup
+            shift = capture_closeup(target_bounds(target), self.get_clock().now().nanoseconds)
+        except (ImportError, RuntimeError, ValueError, TimeoutError) as exc:
+            self.get_logger().info(f"Wrist estimate unavailable ({exc}). Keeping overhead grasp.")
+            shift = None
+        note = "Overhead grasp retained. "
+        if shift is not None and .0005 <= math.hypot(*shift) <= .003:
+            req = GetPositionFK.Request(fk_link_names=[self.hand_frame])
+            req.header.frame_id = "world"
+            req.robot_state.is_diff = True
+            req.robot_state.joint_state.name = list(approach.joint_names)
+            req.robot_state.joint_state.position = list(approach.points[-1].positions)
+            fk, _ = self._call(self.fk_client, req, 4.)
+            if fk and fk.error_code.val == MoveItErrorCodes.SUCCESS and fk.pose_stamped:
+                tcp = fk.pose_stamped[0]
+                tcp.pose.position.x += float(shift[0])
+                tcp.pose.position.y += float(shift[1])
+                replacement = replan(tcp)
+                if replacement and replacement[0]:
+                    suffix = replacement[1]
+                    note = f"Wrist refinement ({shift[0]*1000:+.2f}, {shift[1]*1000:+.2f}) mm. "
+                else:
+                    self.get_logger().info("Refined plan rejected. Keeping overhead grasp.")
+        self._check_pause(approach, opening)
+        self.get_logger().info(note)
+        ok, msg = self._execute(suffix)
+        return ok, note if ok else "After pre-grasp pause: " + msg
 
     def _execute(self, solution_msg):
         # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact

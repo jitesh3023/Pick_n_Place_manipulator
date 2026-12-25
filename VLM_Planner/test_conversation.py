@@ -22,11 +22,13 @@ class ToolTests(unittest.TestCase):
         prompt = "graspgenx pick the blue cube and place it on the green pad"
         for mode in ("preview", "execute"):
             with patch.dict("sys.modules", {"ur5e_robotiq_pick_place.srv": service}), \
+                    patch("wrist_refinement.preview_wrist") as wrist, \
                     patch("planner.state", return_value=dict(moveit_attached=[], knuckle_rad=0.)), \
                     patch("builtins.input", return_value="y") as confirm, \
                     patch("conversation.call", return_value=SimpleNamespace(success=True, message="ok")) as call:
                 turn(None, Conversation(), prompt, mode, None, [])
                 self.assertEqual(confirm.call_count, int(mode == "execute"))
+                self.assertEqual(wrist.call_count, int(mode == "preview"))
                 call.assert_called_once()
                 self.assertEqual(call.call_args.args[3].plan_only, mode == "preview")
 
