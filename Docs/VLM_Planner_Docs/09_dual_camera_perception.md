@@ -1,5 +1,12 @@
 # 09 — Dual-camera perception
 
+1. **Add a wrist camera.** Mount a second RGB-D camera on the wrist to complement the overhead view.
+2. **Align the two views.** Pair depth frames by timestamp and transform both point clouds into world coordinates.
+3. **Refine the grasp.** Use wrist depth to adjust the overhead grasp when the target is clearly visible. Otherwise, keep the original grasp.
+4. **Adapt the grasp in tight spaces.** If initial planning fails, move to a collision-free observation pose and use local clearance to adjust grasp orientation and gripper opening.
+5. **Reposition blocked objects.** Use a controlled gripper push to create clearance, then rescan before attempting a grasp.
+6. **Integrate recovery into the closed loop.** After each scan, choose whether to grasp directly, inspect more closely, adapt the grasp, reposition an object or pick another accessible object first.
+
 The overhead camera selects the object and supplies the initial grasp. The wrist camera can refine that grasp at close range. An object can be outside the wrist view when the command starts.
 
 ## Step 1 — Add a wrist view
@@ -30,7 +37,7 @@ Preview displays half the horizontal difference between the estimated centers as
 ```mermaid
 flowchart TD
     A[Select target from overhead view] --> B{Complete GraspGenX and MTC plan?}
-    B -- No --> C[Stop this transfer before motion]
+    B -- No --> C[Stop before motion, or Step 4 recovery for bin picks]
     B -- Yes --> D{Can the final approach be isolated?}
     D -- No --> E[Execute original plan]
     D -- Yes --> F[Move to pre-grasp and pause]
@@ -53,3 +60,50 @@ At the pause, the planner uses the saved overhead target bounds so the arm can o
 The correction shifts the tool center point by half the measured XY offset, within a 0.5–3 mm range. Grasp height, orientation and gripper opening stay unchanged.
 
 If the object is outside the wrist view, the surface is obscured or replanning fails, the arm can continue along the original approach. A motion failure stops execution without replaying the other trajectory.
+
+## Step 4 — Adapt the grasp in tight spaces
+
+[The pick-and-place task](../../classical/src/ur5e_robotiq_pick_place/scripts/pick_place.py) applies this recovery to GraspGenX picks from the green bin. A bin pick can fail before any motion in two ways: GraspGenX returns no valid pose after three detections, or MTC finds no complete plan for any candidate. In either case the task makes one observation attempt. It never repeats a pick after the arm has started it.
+
+```mermaid
+flowchart TD
+    A[GraspGenX pick from green bin] --> B{Valid poses and complete plan?}
+    B -- Yes --> C[Normal transfer with optional wrist refinement]
+    B -- No --> D{Preview?}
+    D -- Yes --> E[Report recovery available, no motion]
+    D -- No --> F{Collision-free top-down view 10 or 14 cm above object?}
+    F -- No --> X[Report blocked object]
+    F -- Yes --> G[Move hand above object]
+    G --> H[Capture stable wrist depth]
+    H --> I[Return home to clear overhead view]
+    I --> J{Wrist view valid and object unmoved?}
+    J -- No --> X
+    J -- Yes --> K[Rank jaw angles by local clearance]
+    K --> L[Screen IK, collisions and opening]
+    L --> M{Complete MTC plan?}
+    M -- No --> X
+    M -- Yes --> N[Execute adapted transfer once]
+```
+
+### Observation
+
+`_observe` plans a single MTC `MoveTo` that places the fingertips over the saved overhead target, with the tool axis pointing straight down. The planning scene contains the bin walls, the remaining contents and the detected object. It tries 10 cm above the object first, then 14 cm.
+
+At the observation pose, `capture_closeup` reads the wrist depth stream with the same checks as Step 3. It needs three stable frames, a visible top surface within 6 mm of the saved target, and no points on the gripper side of the fingertip plane. It returns the last wrist cloud in world coordinates. The arm then returns home, even if the wrist view is unusable, so the overhead camera has a clear view of the bin again.
+
+### Adapted grasps
+
+[adaptive_grasp.py](../../VLM_Planner/adaptive_grasp.py) combines the wrist cloud with a fresh overhead cloud:
+
+1. Both views must locate the object top within 6 mm of the original selection.
+2. Twelve vertical jaw angles in 15° steps start at the detected object yaw. `refine_grasps` centers each pair on the visible top face and sets grasp depth.
+3. `required_opening` sets the opening from the top face, including 5 mm per pad.
+4. Each finger body occupies a 14 mm × 24 mm strip outside the opening. The strip must:
+   - stay at least 2 mm inside the bin walls,
+   - keep at least 16 mm from any point above fingertip height minus 12 mm,
+   - show visible bin floor beside the pad on both sides.
+5. The task ranks the remaining angles by their smallest margin to a wall or neighbor.
+
+`screen` runs the ranked poses through the same isolated MoveIt validator used by GraspGenX. It checks the 60 mm approach for IK, joint jumps and collisions at the required opening. It keeps up to six poses with the narrowest feasible opening.
+
+The task rebuilds the bin collision model from the fresh overhead cloud and refreshes the OctoMap. It then plans the transfer from home with the adapted poses and pre-opening. Execution follows the Step 3 path, including optional wrist refinement before the final approach. If no observation pose, valid view, adapted grasp or complete plan is available, the task reports the object as blocked.

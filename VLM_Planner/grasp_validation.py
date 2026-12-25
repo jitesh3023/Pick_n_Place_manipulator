@@ -16,7 +16,7 @@ from moveit_msgs.msg import CollisionObject, PlanningSceneComponents as Parts
 from moveit_msgs.srv import GetPlanningScene, GetPositionIK
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSProfile, DurabilityPolicy
-from scipy.spatial.transform import Rotation
+import PyKDL
 from shape_msgs.msg import SolidPrimitive
 from std_msgs.msg import String
 
@@ -139,9 +139,9 @@ class Validator:
         ik.group_name, ik.ik_link_name = GROUP, TCP
         ik.pose_stamped.header.frame_id = 'world'
         target = ik.pose_stamped.pose
-        rot = Rotation.from_matrix(pose[:3, :3])
+        rot = PyKDL.Rotation(*pose[:3, :3].flatten().tolist())
         q = target.orientation
-        q.x, q.y, q.z, q.w = rot.as_quat().tolist()
+        q.x, q.y, q.z, q.w = rot.GetQuaternion()
         ik.timeout.nanosec = 50000000
         # The service only solves IK. Check collisions locally with open fingers.
         ik.robot_state.is_diff = True
@@ -176,7 +176,7 @@ class Validator:
             self.state.update()
             actual = self.state.get_global_link_transform(TCP)
             if (np.linalg.norm(actual[:3, 3] - xyz) > .001 or
-                    (rot.inv() * Rotation.from_matrix(actual[:3, :3])).magnitude() > .01):
+                    (rot.Inverse() * PyKDL.Rotation(*actual[:3, :3].flatten().tolist())).GetRotAngle()[0] > .01):
                 return 'FK mismatch'
             res = CollisionResult()
             self.scene.check_collision(collision, res, self.state)

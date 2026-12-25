@@ -47,6 +47,7 @@ INSTRUCTION = re.compile(
 NUMBER = r"[-+]?\d*\.?\d+"
 XY = re.compile(rf"^\(?\s*({NUMBER})\s*[, ]\s*({NUMBER})\s*\)?$")
 OCTOMAP = "<octomap>"
+NO_PLAN = "no complete plan returned"
 # Fixed world coordinates in ur5e_robotiq_scene.usd. Reserve the entire
 # bin through the rim for its walls and contents, including previous drops.
 BIN_NAMES = {"bin", "box", "container", "box container", "green bin", "green box",
@@ -574,7 +575,10 @@ class PickPlaceNode(Node):
                     break
                 self.get_logger().info(f"{obj}: no valid grasp on attempt {attempt}/{attempts}")
             else:
-                return False, f"No valid GraspGenX pose for {obj} after {attempts} detections. No motion requested."
+                reason = f"No valid GraspGenX pose for {obj} after {attempts} detections"
+                if not retrieval:
+                    return False, reason + ". No motion requested."
+                candidates = []
             box = CollisionObject(id=result.object_id, header=result.pose.header, pose=result.pose.pose)
             size = result.size
             box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x,size.y,size.z])]
@@ -613,9 +617,117 @@ class PickPlaceNode(Node):
         if held:
             label += f" (hypothetical empty hand, excluded {held})"
         self.get_logger().info(label)
-        ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
-                                 destination=target, footprint=(size.x, size.y))
+        adaptive = use_graspgenx and retrieval
+        if candidates or not adaptive:
+            ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
+                                     destination=target, footprint=(size.x, size.y))
+            # Recover only when nothing has moved.
+            if ok or not adaptive or NO_PLAN not in msg:
+                return ok, f"{label}: {msg}"
+            reason = "MTC rejected every GraspGenX candidate"
+        ok, msg = self._adaptive_retry(result, boxes, place, plan_only, reason)
         return ok, f"{label}: {msg}"
+
+    def _adaptive_retry(self, result, boxes, place, plan_only, reason):
+        """Step 4: one wrist observation, then screen jaw angles and openings."""
+        if plan_only:
+            return False, (f"{reason}. Execution would inspect the object with the wrist camera "
+                           "and screen adapted grasps. No motion requested.")
+        obj_id = result.object_id
+        bounds = target_bounds(next(box for box in boxes if box.id == obj_id))
+        self.get_logger().info(f"{reason}. Moving to a wrist observation pose.")
+        ok, msg = self._observe(bounds, boxes)
+        if not ok:
+            return False, msg
+        wrist = None
+        try:
+            from wrist_refinement import capture_closeup
+            wrist = capture_closeup(bounds, self.get_clock().now().nanoseconds, include_cloud=True)
+        except (ImportError, RuntimeError, ValueError, TimeoutError) as exc:
+            msg = f"Wrist observation unavailable ({exc})"
+        # Always clear the overhead view before using it again.
+        ok, home = self._run_task(obj_id, 0., None, False, op="home")
+        if not ok:
+            return False, f"Return home after observation failed: {home}"
+        if wrist is None:
+            return False, f"{reason}. {msg}. Object reported as blocked."
+        held, joints = self._learned_hand(False)
+        self._refresh_grasp_map(held, joints)
+        try:
+            from adaptive_grasp import alternatives, screen
+            overhead = self._bin_points()
+            q = result.pose.pose.orientation
+            ranked, face = alternatives(wrist, overhead, bounds, 2 * math.atan2(q.z, q.w),
+                                        [BIN_X, BIN_Y, HX, HY])
+            candidates, pregrasp = screen(ranked, face) if ranked else ([], None)
+            boxes = [box for box in boxes if box.id != "green_bin"] + [retrieval_bin(overhead, result)]
+        except (ImportError, RuntimeError, ValueError, TimeoutError) as exc:
+            return False, f"{reason}. Adapted grasp unavailable ({exc}). Object reported as blocked."
+        if not candidates:
+            return False, f"{reason}. No adapted grasp clears the neighbours. Object reported as blocked."
+        self.get_logger().info(f"{len(candidates)} adapted grasps, pregrasp {pregrasp:.3f} rad")
+        ok, msg = self._run_task(obj_id, result.size.z, place, False,
+                                 learned=(candidates, boxes, held, self._clearance_goal(joints), True, pregrasp),
+                                 destination="table", footprint=(result.size.x, result.size.y))
+        if not ok and NO_PLAN in msg:
+            return False, f"{reason}. Adapted grasps have no complete plan. Object reported as blocked."
+        return ok, "Adapted grasp after wrist observation. " + msg
+
+    def _observe(self, bounds, boxes):
+        """Plan and execute one collision-checked top-down wrist view."""
+        held, joints = self._learned_hand(False)
+        existing, err = self._scene_objects()
+        if existing is None:
+            return False, err or "Cannot read the planning scene."
+        x, y, top = bounds[:3]
+        for height in (.10, .14):
+            task = core.Task()
+            task.name = "wrist observation"
+            task.properties["timeout"] = min(self.planning_timeout, 30.)
+            task.loadRobotModel(self.mtc_node)
+            pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
+            pipeline.max_velocity_scaling_factor = self.velocity_scaling
+            pipeline.max_acceleration_scaling_factor = self.acceleration_scaling
+            joint_planner = core.JointInterpolationPlanner()
+            joint_planner.max_velocity_scaling_factor = self.velocity_scaling
+            joint_planner.max_acceleration_scaling_factor = self.acceleration_scaling
+            task.add(stages.CurrentState("current"))
+            scene = stages.ModifyPlanningScene("bin and contents")
+            if "green_bin_please" in existing:
+                scene.removeObject("green_bin_please")
+            for box in boxes:
+                scene.addObject(box)
+            task.add(scene)
+            clearance = self._clearance_goal(joints)
+            if clearance is not None:
+                lift = stages.MoveTo("clear tabletop", joint_planner)
+                lift.group = self.arm
+                lift.setGoal(clearance)
+                task.add(lift)
+            goal = PoseStamped()
+            goal.header.frame_id = "world"
+            p, q = goal.pose.position, goal.pose.orientation
+            p.x, p.y, p.z = float(x), float(y), float(top + height)
+            # Tool axis straight down. The wrist camera looks towards it.
+            q.x, q.y, q.z, q.w = 1., 0., 0., 0.
+            frame = PoseStamped()
+            frame.header.frame_id = self.hand_frame
+            move = stages.MoveTo("wrist observation", pipeline)
+            move.group = self.arm
+            move.ik_frame = frame
+            move.setGoal(goal)
+            task.add(move)
+            self.task = task
+            try:
+                planned = task.plan(max_solutions=1)
+            except Exception as e:  # noqa: BLE001
+                return False, f"observation setup failed: {e}"
+            if planned and task.solutions:
+                solution = task.solutions[0]
+                task.publish(solution)
+                ok, msg = self._execute(solution.toMsg())
+                return ok, msg if ok else "Observation motion failed: " + msg
+        return False, "No collision-free wrist observation pose. Object reported as blocked."
 
     # ---------- service ----------
     def _on_request(self, req, res):
@@ -805,7 +917,7 @@ class PickPlaceNode(Node):
             if result is not None:
                 ok, message = result
                 return ok, note + message
-        return False, (f"no complete plan returned (planning budget {self.planning_timeout:g}s). "
+        return False, (f"{NO_PLAN} (planning budget {self.planning_timeout:g}s). "
                        "No movement requested. Check /tmp/pick-task.log for rejected paths.")
 
     def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,

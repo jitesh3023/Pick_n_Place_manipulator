@@ -71,7 +71,7 @@ def preview_wrist(node, *, bounds=None, name=None):
           "(diagnostic only, no change to grasp)")
 
 
-def closeup_shift(frames, bounds):
+def closeup_shift(frames, bounds, *, include_cloud=False):
     """Use the saved overhead target while the hand blocks the overhead view."""
     observations = []
     previous = None
@@ -94,6 +94,8 @@ def closeup_shift(frames, bounds):
             delta = np.median(observations, axis=0) - np.asarray(bounds[:3])
             if not np.linalg.norm(delta) <= .006:
                 raise ValueError("wrist surface differs from saved target")
+            if include_cloud:
+                return points
             return delta[:2] / 2
     raise ValueError("no stable close-up")
 
@@ -106,7 +108,7 @@ def beyond_fingertips(points, tcp):
     return points[(points - [p.x, p.y, p.z]) @ axis > .002]
 
 
-def capture_closeup(bounds, after_ns, timeout=8.):
+def capture_closeup(bounds, after_ns, timeout=8., *, include_cloud=False):
     """Isolated short-lived reader. No spinning the task server's executor."""
     from collections import deque
     from time import monotonic
@@ -145,7 +147,7 @@ def capture_closeup(bounds, after_ns, timeout=8.):
 
     try:
         node.create_subscription(PointCloud2, "/wrist_camera/depth_pcl", lambda msg: queue.append(msg), 2)
-        return closeup_shift(frames(), bounds)
+        return closeup_shift(frames(), bounds, include_cloud=include_cloud)
     finally:
         listener.unregister()
         executor.shutdown()

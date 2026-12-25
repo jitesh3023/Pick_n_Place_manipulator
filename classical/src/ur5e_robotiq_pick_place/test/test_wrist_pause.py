@@ -63,3 +63,59 @@ class PauseTest(unittest.TestCase):
         self.assertFalse(self.perform()[0])
         self.node._execute.assert_called_once()
         self.sample.assert_not_called()
+
+
+class AdaptiveRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.node = Mock()
+        self.target = CollisionObject(id="red_cube")
+        self.target.pose.position.x, self.target.pose.position.z = .55, .035
+        self.target.pose.orientation.w = 1.
+        self.target.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[.05]*3)]
+        self.result = NS(object_id="red_cube", pose=PoseStamped(), size=NS(x=.05, y=.05, z=.05))
+
+    def retry(self, plan_only=False):
+        return PickPlaceNode._adaptive_retry(self.node, self.result, [self.target], PoseStamped(),
+                                             plan_only, "MTC rejected every GraspGenX candidate")
+
+    def test_preview_never_moves(self):
+        ok, msg = self.retry(plan_only=True)
+        self.assertFalse(ok)
+        self.assertIn("No motion requested", msg)
+        self.node._observe.assert_not_called()
+        self.node._run_task.assert_not_called()
+
+    @patch("wrist_refinement.capture_closeup", side_effect=ValueError("target obscured"))
+    def test_missing_wrist_view_returns_home_then_reports_blocked(self, _):
+        self.node._observe.return_value = True, "ok"
+        self.node._run_task.return_value = True, "home trajectory completed"
+        ok, msg = self.retry()
+        self.assertFalse(ok)
+        self.assertIn("blocked", msg)
+        self.assertEqual(self.node._run_task.call_args.kwargs["op"], "home")
+        self.node._run_task.assert_called_once()
+
+    def test_failed_observation_motion_stops(self):
+        self.node._observe.return_value = False, "Observation motion failed: timeout"
+        self.assertEqual(self.retry(), (False, "Observation motion failed: timeout"))
+        self.node._run_task.assert_not_called()
+
+    @patch("adaptive_grasp.screen")
+    @patch("adaptive_grasp.alternatives")
+    @patch("wrist_refinement.capture_closeup")
+    def test_adapted_plan_runs_once(self, capture, alternatives, screen):
+        import numpy as np
+        capture.return_value = np.zeros((1, 3))
+        alternatives.return_value = [("pose", .01)], np.zeros((1, 3))
+        screen.return_value = ["tcp"], .2
+        self.node._observe.return_value = True, "ok"
+        self.node._learned_hand.return_value = [], {}
+        self.node._clearance_goal.return_value = None
+        self.node._run_task.side_effect = [(True, "home"), (False, "controller failed")]
+        with patch("pick_place.retrieval_bin", return_value=CollisionObject(id="green_bin")):
+            ok, msg = self.retry()
+        self.assertFalse(ok)
+        self.assertIn("controller failed", msg)
+        candidates, *_ , pregrasp = self.node._run_task.call_args.kwargs["learned"]
+        self.assertEqual((candidates, pregrasp), (["tcp"], .2))
+        self.assertEqual(self.node._run_task.call_count, 2)
