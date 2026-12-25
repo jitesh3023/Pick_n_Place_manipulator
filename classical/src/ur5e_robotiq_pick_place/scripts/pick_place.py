@@ -1006,6 +1006,19 @@ class PickPlaceNode(Node):
             place.add(move_relative("retreat", 1.0, self.lift))
             task.add(place)
 
+        # At Isaac startup the fingers sit beside the bin. Use the same
+        # collision-checked lift as a pick before rotating towards home.
+        if op == "home" and self.use_detection and self.get_parameter("use_sim_time").value:
+            held, joints = self._learned_hand(plan_only=True)
+            if held:
+                raise RuntimeError("Cannot return home with an attached object.")
+            clearance = self._clearance_goal(joints)
+            if clearance is not None:
+                lift = stages.MoveTo("clear tabletop for home", joint_planner)
+                lift.group = self.arm
+                lift.setGoal(clearance)
+                task.add(lift)
+
         if op in ("home", "transfer"):
             home = stages.MoveTo("return home", pipeline)
             home.group = self.arm

@@ -54,3 +54,14 @@ The check waits up to 25 seconds for advancing timestamps, populated messages, m
 The offline checks passed for graph isolation, the unchanged root layer, optical orientation and projected fingertip workspace. The live check passed after the scene reset. Both cameras published 640 × 480 RGB and depth images, camera info and point clouds with advancing timestamps. Both optical frames had world transforms at the sampled depth timestamps. One sample contained 307,200 positive finite depth values overhead and 211,939 at the wrist, matching the corresponding point cloud counts. Both fingertips and the gap between them were visible in the wrist image. The gripper occupies the upper part of that view.
 
 On a cold start, wait for Isaac playback and an advancing /clock before starting the motion window. The controller spawner timed out during the initial load. Restarting motion after playback activated the joint state broadcaster and both trajectory controllers. No robot motion was commanded. Moving-camera alignment and frame rate have not been measured. The next step is comparing target positions from both cameras before enabling any feedback or pushing.
+
+## Step 2 — Check alignment at rest and during a home move
+
+[The alignment checker](../../cloud/check_alignment.py) reads both point clouds without sending commands. It subscribes with reliable delivery because best-effort delivery dropped many overhead clouds in the pod. It pairs frames at most 20 ms apart, uses each frame's own TF timestamp, and transforms both clouds into world coordinates. Missing reference patches are reported as unseen.
+
+Run this from the repository root. The optional XY seed below is for the yellow cylinder in the reset scene when both cameras can see its top. Omit the option if the cylinder has moved.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+OPENBLAS_NUM_THREADS=1 /usr/bin/python3 cloud/check_alignment.py --target-xy .673 .077
+```
