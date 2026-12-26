@@ -31,3 +31,19 @@ class RetrievalRoutingTest(unittest.TestCase):
             planner.turn(None, None, "pick the pink cuboid from the green bin and place it on the table",
                          "execute", None, [], "mtc")
         confirm.assert_called_once()
+
+
+class PoliteTransferTest(unittest.TestCase):
+    @patch("planner.state", return_value={"moveit_attached": [], "knuckle_rad": 0})
+    @patch("builtins.input", return_value="n")
+    def test_polite_transfer_still_requires_confirmation(self, confirm, state):
+        for prompt in ("can you pick yellow cylinder and place it in the green bin please?",
+                       "Could you please pick up the red cube and put it in the green bin?",
+                       "Would you pick the blue cube and place it on the table?"):
+            with self.assertRaisesRegex(ValueError, "Cancelled GraspGenX"):
+                planner.turn(None, None, prompt, "execute", None, [], "graspgenx")
+        self.assertEqual(confirm.call_count, 3)
+
+    def test_polite_hold_still_rejected(self):
+        with self.assertRaisesRegex(ValueError, "destination"):
+            planner.turn(None, None, "can you pick the blue cube?", "execute", None, [], "graspgenx")

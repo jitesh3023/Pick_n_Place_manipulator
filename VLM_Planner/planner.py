@@ -173,6 +173,12 @@ def turn(node, chat, prompt, mode, infer, results, grasp="mtc"):
     # The default scene has one magenta cuboid, named purple_block.
     prompt = re.sub(r"\b(?:pink|purple|magenta)\s+(?:block|cuboid)\b",
                     "purple block", prompt, flags=re.I)
+    if grasp == "graspgenx":
+        # Route polite requests through the same full-transfer confirmation.
+        prompt = re.sub(r"^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?(?=pick\b)",
+                        "", prompt, flags=re.I)
+        if re.match(r"(?:graspgenx\s+)?(?:please\s+)?pick\b", prompt, re.I):
+            prompt = prompt.rstrip("?!").rstrip()
     if grasp == "graspgenx" and re.match(r"(?:please\s+)?pick\b", prompt, re.I):
         if not re.search(r"\b(place|put|drop|move)\s+", prompt, re.I):
             raise ValueError("GraspGenX needs a destination. Type grasp to select MTC for a hold.")
