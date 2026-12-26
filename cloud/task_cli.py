@@ -22,7 +22,7 @@ from ur5e_robotiq_pick_place.srv import PickPlace
 from ur5e_robotiq_perception.srv import DetectObject
 
 HELP = """
-  pick the red cube and place it on the green pad     Run a task
+  pick the red cube and place it in the green bin     Run a task
   plan pick the red cube and put it at 0.5 -0.2       Plan without moving
   models    Show available detectors
   model dino / model florence    Switch while idle
@@ -76,27 +76,30 @@ def restart(clock_active):
     for row in tmux("list-panes", "-s", "-t", "=sim", "-F",
                     "#{window_name} #{pane_id} #{pane_pid}").splitlines():
         name, pane, pid = row.rsplit(" ", 2)
-        if name not in (*MODES, "isaac"):
+        if name not in (*MODES, "isaac", "grasps"):
             continue
         if name in panes or pane == os.getenv("TMUX_PANE"):
             raise RuntimeError("Use a separate terminal and one pane per project window.")
         signature = "cloud/run_scene.py"
-        if name != "isaac":
+        if name == "grasps":
+            signature = "VLM_Planner/grasp_preview.py"
+        elif name != "isaac":
             signature = f"ur5e_robotiq_{dict(motion='moveit_config', vision='perception', task='pick_place')[name]}"
         processes = subprocess.check_output(
             ["ps", "--sid", pid, "-o", "pid=,args="], text=True)
         matches = [line.split()[0] for line in processes.splitlines()
-                   if signature in line and ("ros2 launch" in line or name == "isaac")]
+                   if signature in line and ("ros2 launch" in line or name in ("isaac", "grasps"))]
         if not matches or (name == "isaac" and "--usd" in processes):
             raise RuntimeError(f"Unexpected {name} process. Use README steps 3–7.")
         panes[name] = (pane, pid, matches)
-    if len(panes) != 4:
+    modes = (*MODES, "grasps") if "grasps" in panes else MODES
+    if len(panes) != len(modes) + 1:
         raise RuntimeError("Expected sim windows isaac, motion, vision and task. Check README steps 3–5.")
-    # Keep the session alive even if all four foreground commands exit.
+    # Keep the session alive even if all foreground commands exit.
     guard = tmux("new-window", "-dP", "-F", "#{pane_id}", "-t", "sim:",
                  "-n", "resetting", "sleep 600")
     try:
-        for name in ("task", "vision", "motion", "isaac"):
+        for name in (*reversed(modes), "isaac"):
             pane, pid, matches = panes[name]
             print("Stopping", name, flush=True)
             tmux("send-keys", "-t", pane, "C-c")
@@ -106,7 +109,7 @@ def restart(clock_active):
                     raise RuntimeError(f"{name} did not stop. Check tmux before restarting.")
                 time.sleep(.5)
             time.sleep(1)
-        for name in ("isaac", *MODES):
+        for name in ("isaac", *modes):
             pane, pid, _ = panes[name]
             command = ("bash cloud/start_cloud.sh" if name == "isaac" else
                        f"bash cloud/start_task.sh {name} >/tmp/pick-{name}.log 2>&1")

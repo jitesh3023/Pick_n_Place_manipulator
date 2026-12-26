@@ -7,9 +7,16 @@ endif()
 
 # find dependencies
 find_package(ament_cmake REQUIRED)
-# uncomment the following section in order to fill in
-# further dependencies manually.
-# find_package(<dependency> REQUIRED)
+find_package(moveit_ros_move_group REQUIRED)
+find_package(moveit_ros_planning REQUIRED)
+find_package(moveit_msgs REQUIRED)
+find_package(pluginlib REQUIRED)
+
+add_library(ur5e_locked_scene SHARED src/locked_scene_service.cpp)
+target_compile_features(ur5e_locked_scene PRIVATE cxx_std_17)
+ament_target_dependencies(ur5e_locked_scene moveit_ros_move_group moveit_ros_planning moveit_msgs pluginlib)
+pluginlib_export_plugin_description_file(moveit_ros_move_group locked_scene_plugin.xml)
+install(TARGETS ur5e_locked_scene LIBRARY DESTINATION lib)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)

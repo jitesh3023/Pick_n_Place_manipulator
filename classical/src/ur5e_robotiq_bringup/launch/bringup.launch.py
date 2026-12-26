@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution, PythonExpression
@@ -7,6 +9,8 @@ from launch_ros.substitutions import FindPackageShare
 from launch.conditions import IfCondition
 
 def generate_launch_description():
+    mount = json.loads((Path(__file__).resolve().parents[1] / "config/wrist_camera.json").read_text())
+    x, y, z = map(str, mount["xyz_m"])
     sim = LaunchConfiguration('sim')
     use_sim_time = LaunchConfiguration('use_sim_time')
     bringup =   FindPackageShare('ur5e_robotiq_bringup')
@@ -25,6 +29,12 @@ def generate_launch_description():
                                                     default_value=PythonExpression(["'", sim, "' == 'isaac'"])),
                               Node(package="robot_state_publisher", executable="robot_state_publisher", parameters=[{"robot_description": robot_description}, sim_time]),
                               Node(package="tf2_ros", executable="static_transform_publisher", name="scene_camera_tf", arguments=["--x", "0.5", "--y", "0.0", "--z", "1.5", "--roll", "3.14159", "--pitch", "0", "--yaw", "0", "--frame-id", "world", "--child-frame-id", "scene_camera_optical"],),
+                              Node(package="tf2_ros", executable="static_transform_publisher",
+                                   name="wrist_camera_tf", parameters=[sim_time],
+                                   condition=IfCondition(PythonExpression(["'", sim, "' == 'isaac'"])),
+                                   arguments=["--x", x, "--y", y, "--z", z,
+                                              "--roll", str(mount["roll_rad"]), "--pitch", "0", "--yaw", "0",
+                                              "--frame-id", "tool0", "--child-frame-id", mount["frame"]]),
                               Node(package="controller_manager", executable="ros2_control_node", parameters=[controllers, sim_time]),
                               # With sim time, activation waits for Isaac's /clock, so allow time to press Play
                               Node(package="controller_manager", executable="spawner",
