@@ -436,3 +436,12 @@ ros2 launch ur5e_robotiq_moveit_config moveit.launch.py sim:=isaac rviz:=false m
 ```
 
 Restart the task service and scan again. Restarting MoveIt loses its previous in-memory scene and attachments. This recovery does not resume a partially completed command. Stop both motion panes before a future full stack restart.
+
+### Near-wall placement verification
+
+A rotated detector box below the rim can overlap the wall even when depth
+places the object inside. For fits exceeding the usual 3 mm margin by up to
+3 mm, inventory fusion requires exactly one matching bin cluster, at least
+70% XY intersection over union, centre agreement within 6 mm, top heights
+within 5 mm and depth bounds inside the walls. The two-frame placement
+check and motion collision geometry are unchanged.

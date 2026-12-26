@@ -152,15 +152,8 @@ clusters, including unnamed ones. It skips gaps below 3 mm or already at
 | Purple block | 0, −25 mm | 6 → 29 mm |
 | Yellow cylinder | −10.6, −10.6 mm | 24 → 35 mm |
 
-These are independent estimates of object motion. No push runs in either mode.
+These are independent estimates of object motion. Step 5a alone only proposes motion.
 In particular, the 6 mm gap may leave too little room to insert a fingertip.
-
-### Remaining Step 5 work
-
-Check fingertip access and the full approach, contact and retreat paths.
-Add object contact monitoring before executing a bounded push in Isaac.
-Return clear of the camera, rescan, verify displacement and neighbours,
-then regenerate grasps. Stop if contact, visibility or progress is uncertain.
 
 ### 5b — Screen a local side-push path
 
@@ -224,7 +217,7 @@ After both single-finger modes fail, the same selector continues in order.
 
 Both check distal pad clearance and sample the local path with the 0.7 rad
 gripper state in MoveIt. The first passing mode stops the search per object.
-The planner previews the selected push even in execute mode. It does not issue a push or resume grasping on the strength of a preview.
+Preview only screens local paths. Execution also requires the full guarded plan in Step 5c.
 
 In the two-object test, top-drag passed 86 samples for the purple block
 (world XY 0, −25 mm) and 61 for the yellow cylinder (−10.6, −10.6 mm).
@@ -232,5 +225,91 @@ Separate tilted checks on those same directions rejected both for wall
 clearance. These outcomes depend on the current scan.
 
 The contact estimates use visible bounding boxes. They do not establish
-surface flatness, applied force, friction or actual displacement. No downward
-preload or motion is commanded. Step 5c still needs controlled contact.
+surface flatness, applied force, friction or actual displacement. The local preview does not command motion or apply preload.
+
+### 5c — Guarded motion in the Isaac scene
+
+Run `bash VLM_Planner/plan.sh`, select GraspGenX, enter `execute` and
+then `empty the bin onto the table`. The single goal confirmation includes
+repositioning. Ordinary transfers take priority. A candidate qualifies only
+after wrist recovery reports the arm home and empty and a new scan accounts
+for the scene. A service failure or uncertain motion stops the goal.
+
+The [task server helper](../../VLM_Planner/push_task.py) reconstructs the
+selected path from fresh overhead depth. It checks the bounds, displacement
+and empty hand, then plans a complete MTC task including approach from the
+current pose, finger configuration, descent, contact, withdrawal, opening and
+return home. During contact only, the two fingertips may overlap OctoMap
+voxels. Explicit bin geometry and depth cells for neighbours stay solid.
+The top drag uses a 10 mm stroke and requires depth evidence of a flat
+surface under both pads. An empirical height correction offsets simulated
+joint tracking error. It is 4.24 mm at 612 mm radial reach and varies by
+0.016 mm per mm of reach, clipped to 3–8 mm. This is specific to the Isaac
+drives and has only been tested near the purple block. It is a position
+command with contact monitoring, without continuous force regulation.
+
+When the local preview finds a fingertip touching an OctoMap voxel during
+the intended top contact, execution asks MTC to plan against the explicit
+bin and neighbour geometry before selecting it. A wall collision never
+qualifies for this additional check.
+
+The [Isaac guard](../../cloud/wall_guard.py) acknowledges a unique request
+and monitors PhysX contacts while the task server renews its lease. An
+unexpected object contact, force over 7 N, penetration over 1 mm, accumulated
+contact over 6 simulation seconds or a lost lease latches a stop. Wall limits
+from Chapter 08 still apply. These limits are experimental and simulation-only.
+A latched stop requires restarting Isaac. Never resume a paused trajectory.
+
+### 5d — Verify and retry
+
+[Push feedback](../../VLM_Planner/push_feedback.py) requires a confirmed
+nonzero contact report and an open, empty gripper. It takes two new RGB
+detector and depth observations. Each must identify one matching object
+inside the bin. The planner requires at least 4 mm of forward progress,
+at most 8 mm lateral drift and at least 3 mm more clearance. Neighbours
+must still match within 6 mm and the target must settle within 4 mm across
+the observations. A changed count, geometry mismatch or stale frame stops
+the goal. The planner never counts a push as a transfer.
+
+The goal loop uses the newly matched depth ID for a fresh GraspGenX
+request. Only a verified placement advances the transfer count. Each
+blocked label gets at most one push per goal.
+
+```mermaid
+flowchart TD
+    A[No remaining direct grasp] --> B{Confirmed home and empty after wrist observation?}
+    B -->|No| S[Stop and report]
+    B -->|Yes| C[Screen displacements and six push modes]
+    C --> D{Full plan and live guard?}
+    D -->|No| S
+    D -->|Yes| E[Guarded contact, retreat and return home]
+    E --> F{Contact confirmed and two scans agree on improvement?}
+    F -->|No| S
+    F -->|Yes| G[Retry GraspGenX with new bounds]
+    G --> H[Verify placement and rescan]
+```
+
+### Simulation check and limitations
+
+The test used a temporary USD session layer with a purple block and yellow
+cylinder in opposite bin corners. The saved scene and friction settings
+were unchanged. Early top-drag attempts triggered the original 5 N guard and MoveIt
+cancelled execution. After adjusting the height and shortening the stroke,
+the 10 mm drag on the purple block completed with 4.03 N peak force and
+1.783 s of measured contact. The block remained at the original depth
+location. Verification stopped the goal before another grasp. A stationary
+object can still produce substantial fingertip contact force.
+
+Successful displacement, re-identification and a subsequent automatic pick
+remain unverified together in Isaac. Tests with controlled observations
+exercise the successful retry, reordered IDs, stale scans, displaced
+neighbours and repeat-push prevention.
+
+### Yellow cylinder force stop
+
+With the original 5 N limit, the cylinder trial reached 5.47 N after 0.100 s of contact. Isaac latched
+the stop and MoveIt preempted the trajectory. The local checks had passed,
+but they do not predict contact force. On a matching push request the task
+now reports the recorded force even after the heartbeat stops. This final
+sample cannot authorize a new motion. Restart the simulator and ROS stack
+after a latched stop. Restarting the planner alone leaves Isaac paused.

@@ -64,8 +64,8 @@ class GoalLoopTests(unittest.TestCase):
         self.confirm.assert_not_called()
         self.assertFalse(self.transfer_one.call_args.args[-1])
 
-    @patch("goal_loop.show_shifts")
-    def test_shift_preview_after_blocked_observation_uses_new_ids(self, show):
+    @patch("goal_loop.recover", return_value=None)
+    def test_recovery_after_blocked_observation_uses_new_ids(self, show):
         from transfer import ObservationBlocked
         goal = dict(task="transfer_all", source="green bin", destination="table")
         self.observe_scene.return_value = scene([BIN, A], 1)
@@ -73,8 +73,35 @@ class GoalLoopTests(unittest.TestCase):
         self.transfer_one.side_effect = ObservationBlocked("home")
         with self.assertRaisesRegex(RuntimeError, "Goal incomplete"):
             run_goal(None, goal, "graspgenx", True, self.infer, None)
-        show.assert_called_once_with([A, BIN], [1])
+        show.assert_called_once_with(None, [A, BIN], [(1, "object")], 2)
         self.transfer_one.assert_called_once()
+
+    @patch("goal_loop.recover")
+    def test_one_push_and_retry_verified_id(self, recover):
+        from transfer import ObservationBlocked
+        goal = dict(task="transfer_all", source="green bin", destination="table")
+        self.observe_scene.side_effect = [scene([BIN, A], 1), scene([A, B], 6)]
+        self.depth_scan.side_effect = [([BIN, A], 2), ([B, A], 7)]
+        self.transfer_one.side_effect = [ObservationBlocked("home"), True]
+        recover.return_value = ([A, BIN], 1, 5, "object")
+        self.assertEqual(run_goal(None, goal, "graspgenx", True, self.infer, None), 1)
+        self.assertEqual(self.transfer_one.call_args.args[1]["id"], "D2")
+        self.confirm.assert_called_once()
+        recover.assert_called_once()
+
+    @patch("goal_loop.recover")
+    def test_retry_blocked_cannot_push_same_label_again(self, recover):
+        from transfer import ObservationBlocked
+        goal = dict(task="transfer_all", source="green bin", destination="table")
+        self.observe_scene.return_value = scene([BIN], 1)
+        self.depth_scan.side_effect = [([BIN], 2), ([BIN], 6)]
+        self.transfer_one.side_effect = ObservationBlocked("home")
+        recover.return_value = ([BIN], 0, 5, "object")
+        with self.assertRaisesRegex(RuntimeError, "Goal incomplete"):
+            run_goal(None, goal, "graspgenx", True, self.infer, None)
+        recover.assert_called_once()
+        self.assertEqual(self.transfer_one.call_count, 2)
+        self.confirm.assert_called_once()
 
     def test_two_transfers_with_new_ids(self):
         self.observe_scene.side_effect = [scene([B, A], 1), scene([A, BIN], 2), scene([BIN], 3)]

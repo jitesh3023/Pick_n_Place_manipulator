@@ -61,6 +61,11 @@ def surface_path(groups, i, delta, mode, lo, hi):
                        (pads[:, :2]-extent[:2]-.002 <= upper[:2])).all(axis=1)
             if np.any(overlap & (pads[:, 2]-extent[2] <= upper[2]+.002)):
                 raise ValueError(f"finger near D{j+1}")
+    if mode == "top-drag":
+        # Isaac's position drives sag under load. Calibrate near 0.61 m
+        # reach using the measured free-space TCP trace; update along the drag.
+        reach = np.linalg.norm(points[:, :2], axis=1)
+        points[:, 2] += np.clip(.00424 + .016*(reach-.612), .003, .008)
     return pose, points, phases
 
 

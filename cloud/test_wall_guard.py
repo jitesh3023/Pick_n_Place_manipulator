@@ -42,3 +42,37 @@ class GuardTests(unittest.TestCase):
             self.touch()
             self.guard.step(.01)
         self.assertIn("0.110 s", self.guard.reason)
+
+
+class PushGuardTests(unittest.TestCase):
+    def test_limits(self):
+        from wall_guard import PushGuard
+        for link, pos, force, depth in ((ROBOT+"wrist", .44, 1., .0001),
+                                       (sorted(TIPS)[0], .6, 1., .0001),
+                                       (sorted(TIPS)[0], .44, 6.01, .0001),
+                                       (sorted(TIPS)[0], .44, 1., .002)):
+            guard = ContactGuard()
+            guard.step(.01)
+            push = PushGuard(guard)
+            push.token = "test"
+            push.bounds = [[.40, .3, .01], [.48, .4, .06]]
+            push.contact(sorted(TIPS)[0], "target", (.44, .35, .05), (.01, 0., 0.), -.0001)
+            self.assertFalse(guard.reason)
+            self.assertEqual(push.peak, 1.)
+            push.contact(link, "target", (pos, .35, .05), (force*.01, 0., 0.), -depth)
+            self.assertTrue(guard.reason)
+
+    def test_seven_newton_boundary(self):
+        from wall_guard import PushGuard
+        guard = ContactGuard()
+        guard.step(1/64)
+        push = PushGuard(guard)
+        push.token = "test"
+        push.bounds = [[.40, .3, .01], [.48, .4, .06]]
+        for force in (5.47, 1.53):
+            push.contact(sorted(TIPS)[0], "target", (.44, .35, .05),
+                         (force/64, 0., 0.), -.0001)
+        self.assertAlmostEqual(push.peak, 7.)
+        self.assertFalse(guard.reason)
+        push.contact(sorted(TIPS)[1], "target", (.44, .35, .05), (.01/64, 0., 0.), -.0001)
+        self.assertIn("7.01 N", guard.reason)

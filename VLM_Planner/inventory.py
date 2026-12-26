@@ -47,7 +47,7 @@ def half_extents(pose, size):
     return rx, ry
 
 
-def location(pose, size):
+def location(pose, size, *, edge_margin=.003):
     """Require the entire rotated footprint to clear the bin walls."""
     x, y, z = pose.position.x, pose.position.y, pose.position.z
     rx, ry = half_extents(pose, size)
@@ -59,7 +59,7 @@ def location(pose, size):
     bottom = z - size.z / 2
     # Below the 95 mm rim a fitted box can include a few edge pixels.
     # Fusion still requires a matching cluster inside the wall mask.
-    margin = .003 if z + size.z/2 < .095 else 0.
+    margin = edge_margin if z + size.z/2 < .095 else 0.
     if dx + rx < .16 + margin and dy + ry < .11 + margin and abs(bottom - .010) < .005:
         return "green bin"
     if (dx - rx > .17 or dy - ry > .12) and abs(bottom) < .005:
@@ -107,13 +107,20 @@ def fuse(groups, detections):
     labels = [[] for _ in groups]
     unresolved = []
     for name, pose, size in detections:
-        if pose is None or location(pose, size) == "unknown":
+        area = location(pose, size) if pose is not None else "unknown"
+        # Below the rim, a rotated fit can include a few wall pixels.
+        # Only allow the extra margin with strong independent depth evidence.
+        edge_fit = area == "unknown" and pose is not None and location(
+            pose, size, edge_margin=.006) == "green bin"
+        if edge_fit:
+            area = "green bin"
+        if area == "unknown":
             unresolved.append(name + " (unverified detection)")
             continue
-        area = location(pose, size)
         x, y, z = pose.position.x, pose.position.y, pose.position.z
         rx, ry = half_extents(pose, size)
         matches = []
+        supported = False
         for index, (region, lo, hi) in enumerate(groups):
             if region != area or abs(z + size.z / 2 - hi[2]) > .015:
                 continue
@@ -123,10 +130,15 @@ def fuse(groups, detections):
             union = 4 * rx * ry + (hi[0]-lo[0]) * (hi[1]-lo[1]) - w*h
             if w*h / union >= .30:
                 matches.append(index)
-        if len(matches) == 1:
+                if edge_fit:
+                    supported = (w*h / union >= .70
+                                 and math.hypot(x-(lo[0]+hi[0])/2, y-(lo[1]+hi[1])/2) <= .006
+                                 and abs(z + size.z/2 - hi[2]) <= .005
+                                 and .39 < lo[0] < hi[0] < .71 and .26 < lo[1] < hi[1] < .48)
+        if len(matches) == 1 and (not edge_fit or supported):
             labels[matches[0]].append(name)
         else:
-            reason = "ambiguous overlap" if matches else "no depth match"
+            reason = "ambiguous overlap" if len(matches) > 1 else "no depth match"
             unresolved.append(f"{name} ({reason})")
     return labels, unresolved
 

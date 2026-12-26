@@ -80,3 +80,18 @@ class FusionTests(unittest.TestCase):
         labels, unresolved = fuse(groups, [("block", self.pose, self.size)])
         self.assertEqual(labels, [[], [], []])
         self.assertIn("no depth match", unresolved[0])
+
+    def test_edge_fit_requires_unique_close_depth_support(self):
+        from inventory import fuse
+        pose = Data(position=Data(x=.444, y=.431745, z=.0325),
+                    orientation=Data(z=.681452, w=.731863))
+        size = Data(x=.101614, y=.044825, z=.045)
+        hit = ("green bin", [.4182, .3796, .02], [.4687, .4745, .055])
+        detection = [("block", pose, size)]
+        self.assertEqual(location(pose, size), "unknown")
+        self.assertEqual(fuse([hit], detection)[0], [["block"]])
+        for groups in ([hit, hit], [("green bin", [.418, .401, .02], [.469, .456, .055])],
+                       [("green bin", hit[1], [.469, .481, .055])]):
+            self.assertFalse(any(fuse(groups, detection)[0]))
+        pose.position.y += .004
+        self.assertFalse(any(fuse([hit], detection)[0]))

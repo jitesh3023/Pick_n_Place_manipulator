@@ -749,6 +749,14 @@ class PickPlaceNode(Node):
     def _on_request(self, req, res):
         self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
+        if text.startswith("inventory_push "):
+            try:
+                from push_task import run_push
+                res.success, res.message = run_push(self, json.loads(text.removeprefix("inventory_push ")),
+                                                    req.plan_only, retrieval_bin)
+            except Exception as exc:
+                res.success, res.message = False, f"Reposition stopped: {exc}"
+            return res
         if text.startswith("inventory_transfer "):
             try:
                 data = json.loads(text.removeprefix("inventory_transfer "))
@@ -1303,7 +1311,7 @@ class PickPlaceNode(Node):
         ok, msg = self._execute(suffix)
         return ok, note if ok else "After pre-grasp pause: " + msg
 
-    def _execute(self, solution_msg):
+    def _execute(self, solution_msg, monitor=None):
         # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact
         # multiple of its 0.1 s sample time (e.g. the gripper's 7.5 s close). The joint trajectory
         # controller rejects any trajectory whose times are not strictly increasing, so drop those.
@@ -1343,7 +1351,8 @@ class PickPlaceNode(Node):
         self.execute_client.send_goal_async(goal).add_done_callback(on_goal)
         deadline = time.monotonic() + 600.
         while not done.wait(.1):
-            if (session and active_guard() != session) or time.monotonic() >= deadline:
+            if ((session and active_guard() != session) or time.monotonic() >= deadline
+                    or (monitor and not monitor.ready())):
                 outcome["abort"] = True
                 if "handle" in outcome:
                     outcome["handle"].cancel_goal_async()

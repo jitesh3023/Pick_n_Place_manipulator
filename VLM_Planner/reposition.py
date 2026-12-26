@@ -7,7 +7,7 @@ from selection import gap_mm
 from push_strategies import first_feasible
 
 
-def shift_options(groups, index):
+def shift_options(groups, index, *, short=False):
     """Find a short translation that improves the tightest visible gap."""
     area, lo, hi = groups[index]
     if area != "green bin":
@@ -18,7 +18,7 @@ def shift_options(groups, index):
         return []
     best = {}
     trial = list(groups)
-    for mm in (10, 15, 20, 25):
+    for mm in ((10,) if short else (10, 15, 20, 25)):
         for k in range(16):
             angle = k*pi/8
             delta = np.array([cos(angle), sin(angle), 0.]) * (mm/1000)
@@ -52,4 +52,4 @@ def show_shifts(groups, indices):
         _, lo, hi = groups[i]
         x, y = (np.asarray(lo[:2]) + hi[:2])/2
         print(f"D{i+1} at ({x:.3f}, {y:.3f}) m")
-        first_feasible(groups, i, options)
+        first_feasible(groups, i, options, drag_options=shift_options(groups, i, short=True))

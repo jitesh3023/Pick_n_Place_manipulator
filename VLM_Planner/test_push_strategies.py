@@ -56,9 +56,9 @@ class Strategies(unittest.TestCase):
             self.assertAlmostEqual(np.linalg.det(rot), 1.)
             self.assertLessEqual(np.linalg.norm(np.diff(points, axis=0), axis=1).max(), .003001)
             a, b = phases.index(mode)-1, phases.index("withdrawal")-1
-            np.testing.assert_allclose(points[b]-points[a], np.r_[shift, 0.])
+            np.testing.assert_allclose(points[b,:2]-points[a,:2], shift)
             if mode == "top-drag":
-                self.assertAlmostEqual(points[a, 2], .0731)
+                self.assertAlmostEqual(points[a, 2], .0731+.00424+.016*(np.hypot(.55,.37)-.612))
             else:
                 self.assertAlmostEqual(rot[2, 0], -.5)
                 edge = points[a]+rot @ [.0118, 0., .0122]
@@ -71,3 +71,18 @@ class Strategies(unittest.TestCase):
         groups.append(("green bin", [.545, .345, .01], [.595, .395, .06]))
         with self.assertRaisesRegex(ValueError, "near D1"):
             side_path(groups, 1, np.array([-.025, 0.]), "top-drag")
+
+    @patch("push_strategies.screen_path")
+    def test_voxel_contact_requires_complete_plan(self, screen):
+        from unittest.mock import Mock
+        planner = Mock(return_value=True)
+        screen.side_effect = ["collision"]*4 + [
+            "collision at waypoint 38 during approach at TCP z=0.073 m (<octomap> / robotiq_85_left_finger_tip_link)"]
+        result = first_feasible([], 0, self.options[:1], contact_plan=planner)
+        self.assertEqual(result[0], "top-drag")
+        planner.assert_called_once()
+        planner.reset_mock()
+        screen.side_effect = None
+        screen.return_value = "collision during approach (bin_wall_back / robotiq_85_left_finger_tip_link)"
+        self.assertIsNone(first_feasible([], 0, self.options[:1], contact_plan=planner))
+        planner.assert_not_called()

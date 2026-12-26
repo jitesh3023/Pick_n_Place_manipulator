@@ -5,6 +5,7 @@ from conversation import state
 from depth_inventory import depth_scan
 from inventory import detector_name, discover, fuse, scan, show_inventory
 from reposition import show_shifts
+from push_feedback import recover
 from selection import select_next, show_selection
 from transfer import MissingObject, NoGrasp, ObservationBlocked, transfer_one, transfer_query
 from verification import center
@@ -74,6 +75,7 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
     previous_stamp = None
     expected = None
     verified = 0
+    pushed = set()
     while True:
         groups, labels, stamp = observe_scene(node, source, infer, frame)
         if previous_stamp is not None and stamp <= previous_stamp:
@@ -118,9 +120,11 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
         if not execute and source == "green bin" and grasp == "graspgenx":
             show_shifts(groups, [i for i, g in enumerate(groups) if g[0] == source and eligible[i]])
         if execute and expected is None:
+            recovery = ("including one guarded push per blocked label, "
+                        if source == "green bin" and grasp == "graspgenx" else "")
             prompt = (f"Execute the whole goal in Isaac Sim using {grasp} "
                       f"(up to {len(current)} transfers from {source} to {goal['destination']}, "
-                      "no further prompts)? [y/N] ")
+                      f"{recovery}no further prompts)? [y/N] ")
             if input(prompt).strip().lower() != "y":
                 print("Goal cancelled. No motion requested.")
                 return 0
@@ -141,15 +145,33 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
                                        [g for g in fresh if g[0] == area])
                     previous_stamp = later
                     if source == "green bin":
-                        blocked.append(groups[int(choice["id"][1:]) - 1])
+                        idx = int(choice["id"][1:])-1
+                        group = groups[idx]
+                        _, lo, hi = group
+                        name = transfer_query(labels[idx], [*center(group), hi[2], hi[0]-lo[0], hi[1]-lo[1]], source)
+                        if name not in pushed:
+                            blocked.append((group, name))
                 eligible[int(choice["id"][1:]) - 1] = []
                 choice = select_next(goal, groups, eligible, infer)
                 if choice is None:
                     if blocked:
                         # Only use the latest verified scan. IDs may have changed.
-                        indices = [i for i, g in enumerate(fresh) if g[0] == source and
-                                   any(math.dist(center(g), center(old)) < .025 for old in blocked)]
-                        show_shifts(fresh, indices)
+                        candidates = [(i, name) for old, name in blocked
+                                      for i, g in enumerate(fresh) if g[0] == source
+                                      and math.dist(center(g), center(old)) < .006]
+                        if execute:
+                            retry = recover(node, fresh, candidates, previous_stamp)
+                            if retry:
+                                groups, idx, previous_stamp, name = retry
+                                pushed.add(name)
+                                labels = [[] for _ in groups]
+                                labels[idx] = [name]
+                                eligible = labels.copy()
+                                blocked = []
+                                choice = {"id": f"D{idx+1}", "destination": goal["destination"]}
+                                continue
+                        else:
+                            show_shifts(fresh, [i for i, _ in candidates])
                     raise RuntimeError("No remaining labeled candidate passed screening. Goal incomplete.") from exc
                 show_selection(choice)
         if not execute:
