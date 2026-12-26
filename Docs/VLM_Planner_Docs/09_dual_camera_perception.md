@@ -129,3 +129,35 @@ segfaulted with NumPy 2.5.4 and completed with 1.26.4. The task launcher sets
 The worker only reads the scene and checks grasps. It returns candidate indices
 and a shared opening angle. A crash, invalid response or 45 second timeout stops
 the retry without sending a pick. Preview stops before the wrist motion.
+
+## Step 5 — Reposition blocked objects
+
+### 5a — Preview the displacement
+
+Select GraspGenX and enter `empty the bin onto the table` at `preview>`.
+The planner prints independent shifts for eligible objects before the normal
+transfer preview. In execution it reports shifts only after exhausting candidates
+and confirming the scene after a blocked wrist observation. Check the printed
+world coordinates because IDs can change between scans.
+
+[The estimator](../../VLM_Planner/reposition.py) tries 16 directions and
+10, 15, 20 and 25 mm translations of each visible footprint. It rejects a
+swept rectangle that reduces the initial minimum gap to walls or other visible
+clusters, including unnamed ones. It skips gaps below 3 mm or already at
+35 mm, requires at least 5 mm improvement and favors the shortest shift reaching
+35 mm. These are preview heuristics. Depth bounds can miss hidden geometry.
+
+| Live scan | Proposed world XY shift | Estimated minimum gap |
+| --- | --- | --- |
+| Purple block | 0, −25 mm | 6 → 29 mm |
+| Yellow cylinder | −10.6, −10.6 mm | 24 → 35 mm |
+
+These are independent estimates of object motion. No push runs in either mode.
+In particular, the 6 mm gap may leave too little room to insert a fingertip.
+
+### Remaining Step 5 work
+
+Check fingertip access and the full approach, contact and retreat paths.
+Add object contact monitoring before executing a bounded push in Isaac.
+Return clear of the camera, rescan, verify displacement and neighbours,
+then regenerate grasps. Stop if contact, visibility or progress is uncertain.

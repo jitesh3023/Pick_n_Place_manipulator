@@ -4,6 +4,7 @@ import math
 from conversation import state
 from depth_inventory import depth_scan
 from inventory import detector_name, discover, fuse, scan, show_inventory
+from reposition import show_shifts
 from selection import select_next, show_selection
 from transfer import MissingObject, NoGrasp, ObservationBlocked, transfer_one, transfer_query
 from verification import center
@@ -113,6 +114,9 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
         show_selection(choice)
         if choice is None:
             return verified
+        blocked = []
+        if not execute and source == "green bin" and grasp == "graspgenx":
+            show_shifts(groups, [i for i, g in enumerate(groups) if g[0] == source and eligible[i]])
         if execute and expected is None:
             prompt = (f"Execute the whole goal in Isaac Sim using {grasp} "
                       f"(up to {len(current)} transfers from {source} to {goal['destination']}, "
@@ -136,9 +140,16 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
                         check_progress([g for g in groups if g[0] == area],
                                        [g for g in fresh if g[0] == area])
                     previous_stamp = later
+                    if source == "green bin":
+                        blocked.append(groups[int(choice["id"][1:]) - 1])
                 eligible[int(choice["id"][1:]) - 1] = []
                 choice = select_next(goal, groups, eligible, infer)
                 if choice is None:
+                    if blocked:
+                        # Only use the latest verified scan. IDs may have changed.
+                        indices = [i for i, g in enumerate(fresh) if g[0] == source and
+                                   any(math.dist(center(g), center(old)) < .025 for old in blocked)]
+                        show_shifts(fresh, indices)
                     raise RuntimeError("No remaining labeled candidate passed screening. Goal incomplete.") from exc
                 show_selection(choice)
         if not execute:

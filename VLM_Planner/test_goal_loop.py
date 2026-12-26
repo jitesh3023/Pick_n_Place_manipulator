@@ -52,6 +52,18 @@ class GoalLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disappeared"):
             run_goal(None, self.goal, "graspgenx", True, self.infer, None)
 
+    @patch("goal_loop.show_shifts")
+    def test_shift_preview_after_blocked_observation_uses_new_ids(self, show):
+        from transfer import ObservationBlocked
+        goal = dict(task="transfer_all", source="green bin", destination="table")
+        self.observe_scene.return_value = scene([BIN, A], 1)
+        self.depth_scan.return_value = ([A, BIN], 2)
+        self.transfer_one.side_effect = ObservationBlocked("home")
+        with self.assertRaisesRegex(RuntimeError, "Goal incomplete"):
+            run_goal(None, goal, "graspgenx", True, self.infer, None)
+        show.assert_called_once_with([A, BIN], [1])
+        self.transfer_one.assert_called_once()
+
     def test_two_transfers_with_new_ids(self):
         self.observe_scene.side_effect = [scene([B, A], 1), scene([A, BIN], 2), scene([BIN], 3)]
         self.transfer_one.return_value = True
