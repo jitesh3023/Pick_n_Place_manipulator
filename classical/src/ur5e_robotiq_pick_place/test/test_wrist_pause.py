@@ -87,6 +87,8 @@ class AdaptiveRetryTest(unittest.TestCase):
 
     @patch("wrist_refinement.capture_closeup", side_effect=ValueError("target obscured"))
     def test_missing_wrist_view_returns_home_then_reports_blocked(self, _):
+        self.node._learned_hand.return_value = [], {}
+        self.addCleanup(self.node._learned_hand.assert_called_once_with, False)
         self.node._observe.return_value = True, "ok"
         self.node._run_task.return_value = True, "home trajectory completed"
         ok, msg = self.retry()

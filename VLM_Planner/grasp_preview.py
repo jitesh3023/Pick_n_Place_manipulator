@@ -134,7 +134,8 @@ class GraspPreview(Node):
             self.latest = {LAYERS[0]: outlines(LAYERS[0], candidates)}
             self.expires = time.monotonic() + 60
             self.refresh()
-            valid = self.validator.rank(candidates, deadline, xyz)
+            valid = self.validator.rank(candidates, deadline, xyz,
+                                        table_header=msg.header if support == 0 else None)
             # Empty array means screening completed without a selection.
             tcp = PoseArray(header=msg.header)
             if valid:

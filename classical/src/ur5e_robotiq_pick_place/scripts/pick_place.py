@@ -10,6 +10,8 @@ Two ROS client libraries live in this process: rclpy for the service and the
 """
 import numpy as np
 from sensor_msgs_py.point_cloud2 import read_points_numpy
+import os
+from pathlib import Path
 import copy
 import math
 import json
@@ -317,6 +319,18 @@ class DepthStream:
                 self.frame = self.cutoff = None
 
 
+def active_guard(path=Path("/tmp/ur5e-isaac-wall-guard")):
+    """Local Isaac session identity, valid only while physics steps advance."""
+    try:
+        state, pid, stamp = path.read_text().split()
+        if state == "active" and int(pid) > 0 and 0 <= time.monotonic() - float(stamp) < 2.:
+            os.kill(int(pid), 0)
+            return int(pid)
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
 class PickPlaceNode(Node):
     def __init__(self, mtc_node):
         super().__init__("pick_place")
@@ -333,6 +347,7 @@ class PickPlaceNode(Node):
         self.acceleration_scaling = p("acceleration_scaling", 0.2).value
         self.place_connect_timeout = p("place_connect_timeout", 5.0).value
         self.planning_timeout = p("planning_timeout", 90.0).value
+        self.guard_session = None
         self.use_detection = p("use_detection", True).value
         self.table_x = p("table_x", 0.36).value
         self.table_y = p("table_y", 0.075).value
@@ -649,28 +664,29 @@ class PickPlaceNode(Node):
         ok, home = self._run_task(obj_id, 0., None, False, op="home")
         if not ok:
             return False, f"Return home after observation failed: {home}"
-        if wrist is None:
-            return False, f"{reason}. {msg}. Object reported as blocked."
         held, joints = self._learned_hand(False)
+        blocked = "Observation complete, home and empty. Object reported as blocked."
+        if wrist is None:
+            return False, f"{reason}. {msg}. {blocked}"
         self._refresh_grasp_map(held, joints)
         try:
             from adaptive_grasp import alternatives, screen
             overhead = self._bin_points()
             q = result.pose.pose.orientation
             ranked, face = alternatives(wrist, overhead, bounds, 2 * math.atan2(q.z, q.w),
-                                        [BIN_X, BIN_Y, HX, HY])
+                                        [BIN_X, BIN_Y, HX, HY], guarded=self.guard_session is not None)
             candidates, pregrasp = screen(ranked, face) if ranked else ([], None)
             boxes = [box for box in boxes if box.id != "green_bin"] + [retrieval_bin(overhead, result)]
         except (ImportError, RuntimeError, ValueError, TimeoutError) as exc:
             return False, f"{reason}. Adapted grasp unavailable ({exc}). Object reported as blocked."
         if not candidates:
-            return False, f"{reason}. No adapted grasp clears the neighbours. Object reported as blocked."
+            return False, f"{reason}. No adapted grasp clears the neighbours. {blocked}"
         self.get_logger().info(f"{len(candidates)} adapted grasps, pregrasp {pregrasp:.3f} rad")
         ok, msg = self._run_task(obj_id, result.size.z, place, False,
                                  learned=(candidates, boxes, held, self._clearance_goal(joints), True, pregrasp),
                                  destination="table", footprint=(result.size.x, result.size.y))
         if not ok and NO_PLAN in msg:
-            return False, f"{reason}. Adapted grasps have no complete plan. Object reported as blocked."
+            return False, f"{reason}. Adapted grasps have no complete plan. {blocked}"
         return ok, "Adapted grasp after wrist observation. " + msg
 
     def _observe(self, bounds, boxes):
@@ -731,6 +747,7 @@ class PickPlaceNode(Node):
 
     # ---------- service ----------
     def _on_request(self, req, res):
+        self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
         if text.startswith("inventory_transfer "):
             try:
@@ -1210,11 +1227,37 @@ class PickPlaceNode(Node):
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
 
     def _check_pause(self, approach, opening):
-        held, joints = self._learned_hand(plan_only=True)
-        if (held or not abs(joints.get(KNUCKLE, math.inf) - opening) < .025
-                or not all(abs(joints.get(name, math.inf) - value) < .015
-                           for name, value in zip(approach.joint_names, approach.points[0].positions))):
-            raise RuntimeError("Unexpected pre-grasp state. Check the arm before continuing.")
+        # Controller success can precede the final MoveIt feedback update.
+        # Re-read state only. Never replay the prefix or relax the tolerances.
+        expected = dict(zip(approach.joint_names, approach.points[0].positions, strict=True))
+        expected[KNUCKLE] = opening
+        deadline = time.monotonic() + 2.
+        consecutive = 0
+        last_error = "state did not stabilize"
+        while True:
+            held, joints = self._learned_hand(plan_only=True)
+            if held:
+                raise RuntimeError(f"Unexpected pre-grasp attachment: {held}")
+            errors = []
+            for name, target in expected.items():
+                actual = joints.get(name, math.nan)
+                limit = .025 if name == KNUCKLE else .015
+                if not math.isfinite(actual) or not math.isfinite(target):
+                    raise RuntimeError(f"Missing or invalid pre-grasp joint: {name}")
+                if abs(actual - target) >= limit:
+                    errors.append(f"{name} measured {actual:.4f}, expected {target:.4f} (limit {limit} rad)")
+            if errors:
+                if consecutive or last_error == "state did not stabilize":
+                    self.get_logger().info("Waiting for pre-grasp feedback: " + ", ".join(errors))
+                last_error = ", ".join(errors)
+                consecutive = 0
+            else:
+                consecutive += 1
+                if consecutive == 2:
+                    return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Pre-grasp state did not settle: {last_error}. Check the arm.")
+            time.sleep(.10)
 
     def _staged_transfer(self, trajectory, index, target, opening, replan):
         # Execute only the already planned prefix. Keep the original checked
@@ -1288,12 +1331,25 @@ class PickPlaceNode(Node):
                 outcome["code"] = None
                 done.set()
                 return
+            outcome["handle"] = handle
+            if outcome.get("abort"):
+                handle.cancel_goal_async()
             handle.get_result_async().add_done_callback(on_result)
 
+        session = self.guard_session
+        if session and active_guard() != session:
+            return False, "Isaac wall guard stopped or stale. Check the scene."
         goal = ExecuteTaskSolution.Goal(solution=solution_msg)
         self.execute_client.send_goal_async(goal).add_done_callback(on_goal)
-        if not done.wait(600.0):
-            return False, "execution timed out"
+        deadline = time.monotonic() + 600.
+        while not done.wait(.1):
+            if (session and active_guard() != session) or time.monotonic() >= deadline:
+                outcome["abort"] = True
+                if "handle" in outcome:
+                    outcome["handle"].cancel_goal_async()
+                return False, "Execution timeout or wall guard lost. Check Isaac before retrying."
+        if session and active_guard() != session:
+            return False, "Wall guard lost during execution. Check Isaac before retrying."
         code = outcome.get("code")
         if code is None:
             return False, "move_group rejected the solution"

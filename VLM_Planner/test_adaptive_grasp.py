@@ -1,7 +1,10 @@
+from pathlib import Path
+import subprocess
+from unittest.mock import patch
 import unittest
 
 import numpy as np
-from adaptive_grasp import alternatives
+from adaptive_grasp import alternatives, _select
 
 INTERIOR = [.55, .37, .16, .11]
 
@@ -31,10 +34,42 @@ class AdaptiveTests(unittest.TestCase):
         self.assertTrue(angles)
         self.assertTrue(all(45 - 1e-6 <= a <= 135 + 1e-6 for a in angles))
 
+    def test_guard_only_allows_nonnegative_wall_clearance(self):
+        def horizontal(x, guarded):
+            scene = bin_scene((x, .37))
+            poses, _ = alternatives(scene, scene, [x, .37, .06, .05, .05], 0., INTERIOR,
+                                    guarded=guarded)
+            return any(abs(p[1, 0]) < .01 for p, _ in poses)
+        self.assertFalse(horizontal(.435, False))
+        self.assertTrue(horizontal(.435, True))
+        self.assertFalse(horizontal(.433, True))
+
     def test_moved_object_is_rejected(self):
         scene = bin_scene((.55, .37))
         with self.assertRaisesRegex(ValueError, "moved"):
             alternatives(scene, scene + [.01, 0, 0], self.bounds, 0., INTERIOR)
+
+
+class ScreeningTests(unittest.TestCase):
+    ranked = [(np.eye(4), .8)]
+
+    def test_worker_failure(self):
+        for error in (subprocess.CalledProcessError(-11, "worker"),
+                      subprocess.TimeoutExpired("worker", 45)):
+            with patch("adaptive_grasp.subprocess.run", side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, "Adaptive screening"):
+                    _select(self.ranked, cube(0, 0))
+
+    def test_worker_result(self):
+        def respond(command, **kwargs):
+            (Path(command[-1]) / "result.json").write_text(reply)
+
+        with patch("adaptive_grasp.subprocess.run", side_effect=respond):
+            reply = "[[0], 0.1]"
+            self.assertEqual(_select(self.ranked, cube(0, 0)), ([0], .1))
+            for reply in ("[[1], 0.1]", "[[0], 0.4]", "broken"):
+                with self.assertRaises(RuntimeError):
+                    _select(self.ranked, cube(0, 0))
 
 
 if __name__ == "__main__":

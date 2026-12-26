@@ -112,10 +112,16 @@ class Conversation:
 
 def call(node, service, name, request, seconds):
     import rclpy
+    scene_monitor = None
     client = node.create_client(service,name)
     try:
         if not client.wait_for_service(timeout_sec=4):
             raise RuntimeError(name + " unavailable")
+        if name == "/pick_place":
+            from moveit_msgs.srv import GetPlanningScene
+            scene_monitor = node.create_client(GetPlanningScene, "/get_planning_scene")
+            if not scene_monitor.wait_for_service(timeout_sec=4):
+                raise RuntimeError("MoveIt unavailable. No request sent. Check /tmp/pick-motion.log.")
         f = client.call_async(request)
         if name == "/pick_place":
             deadline = time.monotonic() + seconds
@@ -127,6 +133,10 @@ def call(node, service, name, request, seconds):
                 if not f.done() and not client.service_is_ready() and not client.wait_for_service(timeout_sec=3.):
                     f.cancel()
                     raise SystemExit("/pick_place disappeared. Check /tmp/pick-task.log and any in-flight motion before retrying.")
+                if (not f.done() and not scene_monitor.service_is_ready()
+                        and not scene_monitor.wait_for_service(timeout_sec=3.)):
+                    f.cancel()
+                    raise SystemExit("MoveIt disappeared. Check /tmp/pick-motion.log and any in-flight motion before retrying.")
         else:
             rclpy.spin_until_future_complete(node,f,timeout_sec=seconds)
         if not f.done():
@@ -136,6 +146,8 @@ def call(node, service, name, request, seconds):
             raise SystemExit(name + " timed out. Check the simulator before retrying.")
         return f.result()
     finally:
+        if scene_monitor is not None:
+            node.destroy_client(scene_monitor)
         node.destroy_client(client)
 
 

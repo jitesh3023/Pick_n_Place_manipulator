@@ -27,6 +27,24 @@ class TimeoutTests(unittest.TestCase):
         v.set_opening.assert_called_with(.085)
         self.assertEqual(v.pregrasp_angle, 0.)
 
+    def test_table_box_requires_exact_cloud_header(self):
+        from moveit_msgs.msg import CollisionObject
+        from shape_msgs.msg import SolidPrimitive
+        from std_msgs.msg import Header
+        v = self.validator
+        v.scene = Mock()
+        box = CollisionObject(primitives=[SolidPrimitive(type=SolidPrimitive.BOX)])
+        box.header.frame_id = "world"
+        box.header.stamp.sec = 12
+        v.boxes = [box]
+        header = Header(frame_id="world")
+        header.stamp.sec = 13
+        with self.assertRaisesRegex(RuntimeError, "No matching"):
+            v.add_target_box(header, 0.)
+        v.scene.apply_collision_object.assert_not_called()
+        v.add_target_box(box.header, float("inf"))
+        v.scene.apply_collision_object.assert_called_once_with(box)
+
     def test_timeout_discards_only_failed_pose(self):
         v = self.validator
         future = v.ik.call_async.return_value

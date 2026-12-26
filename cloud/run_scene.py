@@ -26,8 +26,13 @@ if not omni.usd.get_context().open_stage(args.usd):
 app.update()
 while is_stage_loading():
     app.update()
+guard = None
 if Path(args.usd).resolve() == DEFAULT_USD.resolve():
+    from wall_guard import install, publish_status
     from wrist_camera import add_wrist_camera
+    guard = install(omni.usd.get_context().get_stage())
+    publish_status("starting")
+    print("=== WALL GUARD: installed ===", flush=True)
     add_wrist_camera(omni.usd.get_context().get_stage())
     print("=== WRIST CAMERA: /wrist_camera ===", flush=True)
 for _ in range(30):
@@ -39,13 +44,26 @@ timeline.play()
 print("=== PLAYING (Ctrl+C to stop) ===", flush=True)
 
 last = time.time()
+heartbeat = last_step = 0
 try:
     while app.is_running():
         app.update()
+        if guard:
+            if guard.reason:
+                timeline.pause()
+                publish_status("stopped")
+                # A paused trajectory must never resume on a Play command.
+                while app.is_running():
+                    time.sleep(.2)
+            if guard.steps > last_step and time.monotonic() - heartbeat > .2:
+                publish_status("active")
+                heartbeat, last_step = time.monotonic(), guard.steps
         if time.time() - last > 10:
             print(f"sim time {timeline.get_current_time():.1f} s", flush=True)
             last = time.time()
 except KeyboardInterrupt:
     pass
+if guard:
+    publish_status("stopped")
 timeline.stop()
 app.close()

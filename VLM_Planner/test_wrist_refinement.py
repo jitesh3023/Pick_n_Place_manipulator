@@ -55,6 +55,14 @@ class WristTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             closeup_shift([], self.bounds)
 
+    def test_closeup_can_settle_but_must_have_new_stable_window(self):
+        from wrist_refinement import closeup_shift
+        frames = [(t, tf, cloud) for t, _, tf, _, cloud in self.frames(.002, .1)]
+        with self.assertRaisesRegex(ValueError, "moving"):
+            closeup_shift(frames, self.bounds)
+        frames.extend((t+.3, tf, cloud) for t, _, tf, _, cloud in self.frames(.002))
+        np.testing.assert_allclose(closeup_shift(frames, self.bounds), [.001, 0.], atol=1e-7)
+
     def test_mask_uses_actual_fingertip_plane(self):
         from wrist_refinement import beyond_fingertips
         tcp = SimpleNamespace(translation=SimpleNamespace(x=0., y=0., z=.15),

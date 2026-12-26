@@ -1,0 +1,6 @@
+<library path="ur5e_locked_scene">
+  <class name="ur5e_pick/LockedSceneService" type="ur5e_pick::LockedSceneService"
+         base_class_type="move_group::MoveGroupCapability">
+    <description>Read the scene and occupancy tree under the monitor lock.</description>
+  </class>
+</library>

@@ -37,6 +37,21 @@ class GoalLoopTests(unittest.TestCase):
         self.assertEqual([c.args[1]["id"] for c in self.transfer_one.call_args_list], ["D1", "D2"])
         self.confirm.assert_called_once()
 
+    def test_blocked_observation_needs_unchanged_scene(self):
+        from transfer import ObservationBlocked
+        self.observe_scene.return_value = scene([A, B], 1)
+        self.depth_scan.return_value = ([B, A], 2)
+        self.infer.side_effect = ['{"id":"D1"}', '{"id":"D2"}']
+        self.transfer_one.side_effect = [ObservationBlocked("home"), False]
+        run_goal(None, self.goal, "graspgenx", True, self.infer, None)
+        self.assertEqual(self.transfer_one.call_count, 2)
+        self.confirm.assert_called_once()
+        self.infer.side_effect = ['{"id":"D1"}']
+        self.depth_scan.return_value = ([B], 2)
+        self.transfer_one.side_effect = ObservationBlocked("home")
+        with self.assertRaisesRegex(RuntimeError, "disappeared"):
+            run_goal(None, self.goal, "graspgenx", True, self.infer, None)
+
     def test_two_transfers_with_new_ids(self):
         self.observe_scene.side_effect = [scene([B, A], 1), scene([A, BIN], 2), scene([BIN], 3)]
         self.transfer_one.return_value = True

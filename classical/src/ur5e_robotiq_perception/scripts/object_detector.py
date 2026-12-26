@@ -120,6 +120,7 @@ class ObjectDetector(Node):
             self.sam = Sam2Model.from_pretrained(
                 checkpoint, revision=revision, use_kernels=False).to(self.device).eval()
         self.mask_pub = self.create_publisher(Image, "~/mask", 1)
+        self.box_pub = self.create_publisher(CollisionObject, "~/grasp_box", 8)
         self.cloud_pub = self.create_publisher(PointCloud2, "~/object_cloud", 1)
         self.bridge = CvBridge()
         self.rgb = self.depth = self.info = None
@@ -326,6 +327,8 @@ class ObjectDetector(Node):
         mask_msg = self.bridge.cv2_to_imgmsg(mask.astype(np.uint8) * 255, "mono8")
         mask_msg.header = rgb_msg.header
         self.mask_pub.publish(mask_msg)
+        # Publish the bounding geometry for private collision screening only.
+        self.box_pub.publish(self._collision_box(res.object_id, res.pose, size))
         self.cloud_pub.publish(point_cloud2.create_cloud_xyz32(
             res.pose.header, points.astype(np.float32)))
         self._publish_debug(rgb, res.bbox, query, ok=True, mask=mask)
@@ -405,17 +408,22 @@ class ObjectDetector(Node):
         pose.orientation.z, pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         return pose, Vector3(x=float(sx), y=float(sy), z=top - support)
 
-    async def _add_to_scene(self, object_id, pose, size):
-        if not self.scene_client.wait_for_service(timeout_sec=2.0):
-            return False, "/apply_planning_scene is not available (is move_group running?)"
+    @staticmethod
+    def _collision_box(object_id, pose, size):
         obj = CollisionObject()
-        obj.header.frame_id = pose.header.frame_id
+        obj.header = pose.header
         obj.id = object_id
         obj.pose = pose.pose
         box = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x, size.y, size.z])
         obj.primitives.append(box)
         obj.primitive_poses.append(Pose())  # relative to obj.pose
         obj.operation = CollisionObject.ADD  # ADD with an existing id replaces it
+        return obj
+
+    async def _add_to_scene(self, object_id, pose, size):
+        if not self.scene_client.wait_for_service(timeout_sec=2.0):
+            return False, "/apply_planning_scene is not available (is move_group running?)"
+        obj = self._collision_box(object_id, pose, size)
         scene = PlanningScene(is_diff=True)
         scene.robot_state.is_diff = True
         scene.world.collision_objects.append(obj)

@@ -416,3 +416,23 @@ The fingertip height is the support height plus the larger of 18 mm and half the
 ### Step 8 follow-up — task service disappeared during a transfer
 
 The task process exited with ROS InvalidHandle after the OctoMap refresh. Its executor was adding an event handler to the wait set during subscription teardown. The task now keeps both depth subscriptions alive for the node lifetime and waits for a newer camera stamp on every request. The CLI checks for loss of the service while waiting for a reply. It never resends a pending transfer. Losing a reply does not cancel any motion already underway. Inspect Isaac and /tmp/pick-task.log before starting a new goal.
+
+### Recovery when MoveIt exits during an OctoMap read
+
+The Jazzy 2.12.4 crash trace reached GetPlanningScene and getOctomapMsg during a live depth update. The [scene service](../../classical/src/ur5e_robotiq_moveit_config/src/locked_scene_service.cpp) holds MoveIt's LockedPlanningSceneRO while serializing the requested components, including the occupancy tree. The launch file disables the original service. For Isaac on Linux it also keeps the simple controller manager library loaded through process teardown to avoid the observed callback-group shutdown crash.
+
+On a new checkout, build the plugin from the sourced ROS environment before launching motion.
+
+```bash
+cd classical
+colcon build --symlink-install --packages-select ur5e_robotiq_moveit_config
+source install/setup.bash
+```
+
+If the CLI reports MoveIt disappeared, inspect /tmp/pick-motion.log and /tmp/pick-task.log. Closing the CLI does not stop an already accepted trajectory. Check for live motion or held objects and stop the stalled task service before restoring MoveIt. If both controllers and robot state publisher are still running and move_group is absent, relaunch just MoveIt in a second motion pane using the sourced workspace.
+
+```bash
+ros2 launch ur5e_robotiq_moveit_config moveit.launch.py sim:=isaac rviz:=false move_group_only:=true
+```
+
+Restart the task service and scan again. Restarting MoveIt loses its previous in-memory scene and attachments. This recovery does not resume a partially completed command. Stop both motion panes before a future full stack restart.

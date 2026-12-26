@@ -5,7 +5,7 @@ from conversation import state
 from depth_inventory import depth_scan
 from inventory import detector_name, discover, fuse, scan, show_inventory
 from selection import select_next, show_selection
-from transfer import MissingObject, NoGrasp, transfer_one, transfer_query
+from transfer import MissingObject, NoGrasp, ObservationBlocked, transfer_one, transfer_query
 from verification import center
 
 
@@ -128,6 +128,14 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
                 if grasp != "graspgenx":
                     raise
                 print(exc)
+                if isinstance(exc, ObservationBlocked):
+                    fresh, later = depth_scan(node, source=source, stamped=True)
+                    if later <= previous_stamp:
+                        raise RuntimeError("Stale depth after wrist observation.")
+                    for area in {source, goal["destination"]}:
+                        check_progress([g for g in groups if g[0] == area],
+                                       [g for g in fresh if g[0] == area])
+                    previous_stamp = later
                 eligible[int(choice["id"][1:]) - 1] = []
                 choice = select_next(goal, groups, eligible, infer)
                 if choice is None:

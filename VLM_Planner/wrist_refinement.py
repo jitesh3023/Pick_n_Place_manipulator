@@ -75,6 +75,7 @@ def closeup_shift(frames, bounds, *, include_cloud=False):
     """Use the saved overhead target while the hand blocks the overhead view."""
     observations = []
     previous = None
+    failure = "no stable close-up"
     for stamp, transform, points in frames:
         if previous is not None and stamp <= previous:
             continue
@@ -86,7 +87,11 @@ def closeup_shift(frames, bounds, *, include_cloud=False):
             start, origin, orientation = stamp, pos, quat
         if (not np.linalg.norm(pos-origin) <= .001 or
                 not abs(quat @ orientation) >= np.cos(np.deg2rad(.5)/2)):
-            raise ValueError("wrist moving")
+            # Discard the moving window. Only accept a complete new series
+            # within capture_closeup's original deadline.
+            observations.clear()
+            failure = "wrist moving"
+            start, origin, orientation = stamp, pos, quat
         observations.append(visible_top(points, bounds))
         if len(observations) >= 3 and stamp - start >= .10:
             if np.max(np.ptp(observations, axis=0)) > .003:
@@ -97,7 +102,7 @@ def closeup_shift(frames, bounds, *, include_cloud=False):
             if include_cloud:
                 return points
             return delta[:2] / 2
-    raise ValueError("no stable close-up")
+    raise ValueError(failure)
 
 
 def beyond_fingertips(points, tcp):

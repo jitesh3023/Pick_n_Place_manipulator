@@ -1,5 +1,5 @@
 """Read-only grasp screening in an isolated MoveIt scene."""
-from collections import Counter
+from collections import Counter, deque
 from grasp_geometry import opening_angle, required_opening, support_height
 from time import monotonic
 from tempfile import NamedTemporaryFile
@@ -31,6 +31,9 @@ class Validator:
         self.executor.add_node(self.node)
         self.snapshot = self.node.create_client(GetPlanningScene, '/get_planning_scene')
         self.ik = self.node.create_client(GetPositionIK, '/compute_ik')
+        self.boxes = deque(maxlen=8)
+        self.node.create_subscription(CollisionObject, '/object_detector/grasp_box',
+                                      lambda msg: self.boxes.append(msg), 8)
         self.xml = None
         self.model = None
         self.node.create_subscription(String, '/robot_description',
@@ -69,6 +72,9 @@ class Validator:
                 urdf.flush()
                 self.model = RobotModel(urdf.name, str(config / 'ur5e_robotiq.srdf'))
         self.scene = PlanningScene(self.model)
+        # MoveIt Python can reuse world objects across PlanningScene instances.
+        # Rebuild this private copy from the current snapshot on every request.
+        self.scene.remove_all_collision_objects()
         in_bin = False
         if xyz is not None:
             x, y, _ = np.median(xyz, axis=0)
@@ -185,8 +191,26 @@ class Validator:
             clearance = min(clearance, res.distance)
         return travel, clearance
 
-    def rank(self, candidates, deadline, xyz=None):
+    def add_target_box(self, header, deadline):
+        # ROS may deliver the cloud before its matching geometry.
+        until = min(deadline, monotonic() + 2.)
+        while True:
+            for box in reversed(self.boxes):
+                if box.header == header:
+                    if len(box.primitives) != 1 or box.primitives[0].type != SolidPrimitive.BOX:
+                        raise ValueError("Invalid tabletop grasp box")
+                    if self.scene.apply_collision_object(box) is False:
+                        raise RuntimeError("Could not add target to grasp screening scene")
+                    return
+            remaining = until - monotonic()
+            if remaining <= 0:
+                raise RuntimeError("No matching tabletop grasp box. Check vision service.")
+            self.executor.spin_once(timeout_sec=remaining)
+
+    def rank(self, candidates, deadline, xyz=None, *, table_header=None):
         self.prepare(xyz)
+        if table_header is not None:
+            self.add_target_box(table_header, deadline)
         accepted, rejected = [], Counter()
         for pose, score in candidates:
             if monotonic() >= deadline:

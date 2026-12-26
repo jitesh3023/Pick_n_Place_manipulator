@@ -17,6 +17,7 @@ case "$1" in
   vision) export PICK_VLM="${PICK_VLM:-IDEA-Research/grounding-dino-tiny}"
           exec ros2 launch ur5e_robotiq_perception perception.launch.py python:=/workspace/envs/pick/bin/python ;;
   task) export PYTHONPATH="$PWD/../VLM_Planner:$PYTHONPATH"
+        export PICK_SCREEN_PYTHON="${PICK_SCREEN_PYTHON:-/workspace/envs/pick/bin/python}"
         exec ros2 launch ur5e_robotiq_pick_place pick_place.launch.py sim:=isaac ;;
   plan|execute)
     only=true

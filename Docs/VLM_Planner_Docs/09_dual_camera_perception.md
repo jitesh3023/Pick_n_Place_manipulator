@@ -99,7 +99,7 @@ At the observation pose, `capture_closeup` reads the wrist depth stream with the
 2. Twelve vertical jaw angles in 15° steps start at the detected object yaw. `refine_grasps` centers each pair on the visible top face and sets grasp depth.
 3. `required_opening` sets the opening from the top face, including 5 mm per pad.
 4. Each finger body occupies a 14 mm × 24 mm strip outside the opening. The strip must:
-   - stay at least 2 mm inside the bin walls,
+   - stay 2 mm inside the walls or allow zero margin with the [Chapter 08 contact guard](08_adaptive_gripper_opening.md) active,
    - keep at least 16 mm from any point above fingertip height minus 12 mm,
    - show visible bin floor beside the pad on both sides.
 5. The task ranks the remaining angles by their smallest margin to a wall or neighbor.
@@ -107,3 +107,25 @@ At the observation pose, `capture_closeup` reads the wrist depth stream with the
 `screen` runs the ranked poses through the same isolated MoveIt validator used by GraspGenX. It checks the 60 mm approach for IK, joint jumps and collisions at the required opening. It keeps up to six poses with the narrowest feasible opening.
 
 The task rebuilds the bin collision model from the fresh overhead cloud and refreshes the OctoMap. It then plans the transfer from home with the adapted poses and pre-opening. Execution follows the Step 3 path, including optional wrist refinement before the final approach. If no observation pose, valid view, adapted grasp or complete plan is available, the task reports the object as blocked.
+
+### Pre-grasp feedback settling
+
+The purple block transfer stopped at the wrist checkpoint after the controllers reported success. A later comparison against the saved approach showed a maximum joint error of 0.0041 rad. The original failing sample was not recorded. The task now polls MoveIt at 100 ms intervals with a two-second settling window and requires two consecutive readings within the original tolerances (0.015 rad for arm joints and 0.025 rad for the gripper). Missing or invalid joint data and unexpected attachments stop the task immediately. Persistent mismatches identify the joint and its measured and expected positions. Rechecking feedback never replays motion.
+
+### Recovery after a moving wrist observation
+
+The close-up reader discards a moving observation window and starts a new one within the original eight-second deadline. It still requires three distinct frames spanning at least 100 ms, with translation within 1 mm and rotation within 0.5 degrees. Persistent motion remains a rejection.
+
+After an unsuccessful observation the task must finish returning home and confirm the hand is open and empty before reporting a recoverable block. The goal loop then checks a newer overhead scan against both areas before considering another eligible object. The failed object stays excluded until a transfer changes the scene. An observation motion failure, failed return, missing attachment feedback or changed scene stops the goal.
+
+The private validator also clears its cached collision objects before importing each current snapshot. Alternating table and bin checks confirmed that the solid bin proxy was replaced by four individual walls on retrieval and restored for tabletop screening. A red cube preview passed initial screening but MTC still rejected a finger collision with the bin geometry. No live observation motion was run for this change.
+
+### Wrist retry screening
+
+After returning home, the task sends candidate poses, scores and face points to a
+short-lived MoveIt screening process. On this pod the finger angle calculation
+segfaulted with NumPy 2.5.4 and completed with 1.26.4. The task launcher sets
+`PICK_SCREEN_PYTHON` to `/workspace/envs/pick/bin/python` for this check.
+The worker only reads the scene and checks grasps. It returns candidate indices
+and a shared opening angle. A crash, invalid response or 45 second timeout stops
+the retry without sending a pick. Preview stops before the wrist motion.
