@@ -161,3 +161,76 @@ Check fingertip access and the full approach, contact and retreat paths.
 Add object contact monitoring before executing a bounded push in Isaac.
 Return clear of the camera, rescan, verify displacement and neighbours,
 then regenerate grasps. Stop if contact, visibility or progress is uncertain.
+
+### 5b — Screen a local side-push path
+
+The same GraspGenX bin preview now checks one open-jaw approach for each
+suggested shift. [The path generator](../../VLM_Planner/push_preview.py)
+aligns the jaw axis with the shift. It estimates contact at the back of
+the visible bounding box, with the opposite finger beyond the object.
+
+1. Check the projected object width plus 6 mm against the 85 mm opening.
+2. Sample descent from 180 mm world height, a 3 mm approach, the proposed
+   push, a 3 mm withdrawal and a vertical lift. Samples are at most 3 mm apart.
+3. Check both estimated finger footprints against the walls and all visible
+   bin neighbours. Keep 2 mm of extra wall clearance.
+4. In a separate read-only process, check IK continuity, forward kinematics
+   and MoveIt collisions at each sample. Stop at the first failure.
+
+In the two-object scene the purple block exceeded the opening along the
+suggested direction. On the diagonal yellow-cylinder approach the right
+fingertip intersected the back wall during descent at TCP height 58 mm.
+Neither path is ready for contact execution.
+
+These are local Cartesian samples only. The preview does not connect the
+current arm pose to the start, time the path, model object movement or
+authorize contact. The static OctoMap can reject intended object contact.
+Other approach directions and contact strategies remain untested.
+
+### 5b follow-up — Sequential push strategies
+
+Run `bash VLM_Planner/plan.sh`, select GraspGenX and enter `empty the bin onto the table`.
+The planner calls the [strategy selector](../../VLM_Planner/push_strategies.py) automatically in preview and after exhausting eligible grasps with a confirmed blocked observation in execute mode.
+For each object the selector keeps the best displacement per direction from
+Step 5a, then tries these modes in order across the retained directions.
+
+1. **open** straddles the object along the push direction.
+2. **closed** turns the jaws across the push and uses the configured 0.7 rad
+   closed position. The estimated remaining gap is 12 mm.
+3. **single+** and **single-** align one open finger with the support edge or
+   corner and check clearance for the idle finger on either side.
+
+The first passing local path ends the search for that object. Geometry or
+collision rejection advances to the next candidate. Worker failure stops
+screening for that object. Each object is evaluated independently. No movement
+is requested. A passing result still needs approach planning from the current
+arm pose, contact monitoring and a fresh scan before further action.
+
+On the two-object scene, none of 28 purple-block or 16 yellow-cylinder
+candidates passed. The visible bounding box can overestimate corner extent
+on rounded objects. A failed search only rules out the sampled paths.
+
+### 5b follow-up — Top drag and tilted fingertip fallback
+
+After both single-finger modes fail, the same selector continues in order.
+
+5. **top-drag** uses the closed gripper, aligns the distal edges along the
+   longer visible dimension and lowers them to the estimated top. The TCP
+   stays 13.1 mm above that height based on the closed fingertip mesh. It
+   translates horizontally, releases vertically and lifts.
+6. **tilted** inclines the closed gripper 30 degrees toward the interior,
+   placing the leading edge about 4 mm below the estimated upper edge on
+   the rear side. It pushes horizontally, withdraws diagonally and lifts.
+
+Both check distal pad clearance and sample the local path with the 0.7 rad
+gripper state in MoveIt. The first passing mode stops the search per object.
+The planner previews the selected push even in execute mode. It does not issue a push or resume grasping on the strength of a preview.
+
+In the two-object test, top-drag passed 86 samples for the purple block
+(world XY 0, −25 mm) and 61 for the yellow cylinder (−10.6, −10.6 mm).
+Separate tilted checks on those same directions rejected both for wall
+clearance. These outcomes depend on the current scan.
+
+The contact estimates use visible bounding boxes. They do not establish
+surface flatness, applied force, friction or actual displacement. No downward
+preload or motion is commanded. Step 5c still needs controlled contact.

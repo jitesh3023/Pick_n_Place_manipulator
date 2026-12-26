@@ -139,7 +139,7 @@ class Validator:
         set_angle(angle)
         return angle
 
-    def check(self, pose, deadline):
+    def check(self, pose, deadline, *, path=None):
         req = GetPositionIK.Request()
         ik = req.ik_request
         ik.group_name, ik.ik_link_name = GROUP, TCP
@@ -159,8 +159,9 @@ class Validator:
         collision.verbose = True
         # Base and TCP axes coincide. Approach 60 mm and retrace the same
         # checked states in reverse for an empty-gripper retreat.
-        for offset in np.linspace(.090, .150, 13):
-            xyz = pose[:3, 3] + offset * pose[:3, 2]
+        points = path if path is not None else [pose[:3, 3] + offset * pose[:3, 2]
+                                                for offset in np.linspace(.090, .150, 13)]
+        for index, xyz in enumerate(points):
             target.position.x, target.position.y, target.position.z = xyz.tolist()
             ik.robot_state.joint_state.position = seed.tolist()
             if monotonic() >= deadline:
@@ -174,7 +175,7 @@ class Validator:
                 return 'IK'
             joints = self.positions(result.solution.joint_state)
             delta = joints - seed
-            if offset > .090 and np.max(np.abs(delta)) > .25:
+            if index and np.max(np.abs(delta)) > .25:
                 return 'joint jump'
             travel += np.linalg.norm(delta)
             seed = joints
@@ -187,7 +188,9 @@ class Validator:
             res = CollisionResult()
             self.scene.check_collision(collision, res, self.state)
             if res.collision:
-                return f"collision {round((.150-offset)*1000)} mm before TCP"
+                if path is not None:
+                    return f"collision at waypoint {index+1}"
+                return f"collision {5*(12-index)} mm before TCP"
             clearance = min(clearance, res.distance)
         return travel, clearance
 

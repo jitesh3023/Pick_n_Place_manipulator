@@ -52,6 +52,18 @@ class GoalLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disappeared"):
             run_goal(None, self.goal, "graspgenx", True, self.infer, None)
 
+    @patch("push_strategies.screen_path")
+    def test_bin_preview_runs_strategies_without_motion_prompt(self, screen):
+        goal = dict(task="transfer_all", source="green bin", destination="table")
+        self.observe_scene.return_value = scene([BIN], 1)
+        screen.side_effect = lambda groups, i, delta, mode: (
+            "86 local waypoints passed static checks" if mode == "top-drag" else "collision")
+        run_goal(None, goal, "graspgenx", False, self.infer, None)
+        self.assertEqual(list(dict.fromkeys(c.args[3] for c in screen.call_args_list)),
+                         ["open", "closed", "single+", "single-", "top-drag"])
+        self.confirm.assert_not_called()
+        self.assertFalse(self.transfer_one.call_args.args[-1])
+
     @patch("goal_loop.show_shifts")
     def test_shift_preview_after_blocked_observation_uses_new_ids(self, show):
         from transfer import ObservationBlocked
