@@ -1,4 +1,13 @@
-# VLA Learning — π0.5 inference workflow
+# VLA Learning — π0.5 on the UR5e
+
+## Implementation steps
+
+1. **[Control the robot](02_control_the_robot.md).** Set up teleoperation in Isaac Sim, check motion limits and practice one pick and place.
+2. **Record and replay a demonstration.** Save the instruction, both camera views, joint positions and commands in LeRobot format. Replay one episode to check the timing.
+3. **Train π0.5.** Collect more demonstrations, including recoveries from failed grasps. Fine-tune the model and check its predictions on episodes it hasn’t seen.
+4. **Test the robot.** Run the policy in Isaac Sim with safety checks. Compare its results with the classical and VLM pipelines on the same tasks.
+
+## Inference workflow
 
 ```mermaid
 flowchart TD
