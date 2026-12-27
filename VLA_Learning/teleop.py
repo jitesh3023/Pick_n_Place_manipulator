@@ -1,5 +1,6 @@
 """UR5e keyboard control for the fixed overhead Isaac scene."""
 import argparse
+import xml.etree.ElementTree as ET
 import fcntl
 import io
 import threading
@@ -19,19 +20,61 @@ from control_msgs.action import FollowJointTrajectory
 from rclpy.action import ActionClient
 from rclpy.signals import SignalHandlerOptions
 from trajectory_msgs.msg import JointTrajectoryPoint
-from moveit_msgs.srv import GetPositionFK, GetPositionIK, GetStateValidity
+from moveit_msgs.msg import Constraints, JointConstraint
+from moveit_msgs.srv import GetMotionPlan, GetPositionFK, GetPositionIK, GetStateValidity
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import JointState, CompressedImage, Image
+from sensor_msgs.msg import JointState, CompressedImage, Image, PointCloud2
+from std_srvs.srv import Empty
+from moveit_msgs.srv import GetPlanningScene
 from rclpy.executors import SingleThreadedExecutor
 
 ARM = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
        "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
 GRIP = "robotiq_85_left_knuckle_joint"
-AXES = {"w": ("y", 1), "s": ("y", -1), "a": ("x", -1), "d": ("x", 1),
-        "r": ("z", 1), "f": ("z", -1)}
-JOG = {"i": (ARM[2], -.05), "k": (ARM[2], .05),
-       "j": (ARM[4], -.05), "l": (ARM[4], .05)}
-HELP = "I/K elbow | J/L wrist 2 | W/S and A/D table | R/F height | Q/E yaw | O/C fingers | Space cancel | X exit"
+# Keyboard tuning. Edit the normal or fine column, then restart teleop.
+# Target          decrease increase normal  fine   unit
+CONTROLS = {
+    "x":            ("a", "d",       20,     5,    "mm"),
+    "y":            ("s", "w",       20,     5,    "mm"),
+    "z":            ("f", "r",       20,     5,    "mm"),
+    "yaw":          ("e", "q",        5,     2,    "deg"),
+    GRIP:           ("o", "c",     0.10,  0.05,    "rad"),
+    "elbow_joint":  ("i", "k",     0.10,  0.05,    "rad"),
+    "wrist_2_joint": ("j", "l",    0.10,  0.05,    "rad"),
+}
+STEP_SECONDS = 0.6
+
+
+def key_guide(controls):
+    actions = {
+        "x": ("Move left", "Move right"),
+        "y": ("Move toward image bottom", "Move toward image top"),
+        "z": ("Lower gripper", "Raise gripper"),
+        "yaw": ("Rotate clockwise", "Rotate counterclockwise"),
+        GRIP: ("Open fingers", "Close fingers"),
+        "elbow_joint": ("Decrease elbow angle", "Increase elbow angle"),
+        "wrist_2_joint": ("Decrease wrist 2 angle", "Increase wrist 2 angle"),
+    }
+    lines = ["Directions follow the overhead camera. Rotation is about world Z."]
+    for target, (minus, plus, _, _, unit) in CONTROLS.items():
+        down, up = actions[target]
+        lines.append(f"{minus.upper()}  {down:<26} {plus.upper()}  {up:<26} {controls[plus][1]:g} {unit}")
+    lines.append("T toggle OctoMap checks | M refresh map | ? show keys")
+    lines.append(f"{STEP_SECONDS:g} s per step | Space request cancel | X exit")
+    return "\n".join(lines)
+
+
+def keyboard_controls(fine):
+    controls = {}
+    for target, (minus, plus, normal, small, unit) in CONTROLS.items():
+        step = small if fine else normal
+        if not math.isfinite(step) or step <= 0 or (unit == "rad" and step > .15):
+            raise SystemExit(f"Invalid {target} step {step} {unit}. Joint steps must be ≤ 0.15 rad.")
+        for key, value in ((minus, -step), (plus, step)):
+            if key in controls or len(key) != 1 or not key.isascii() or not key.islower() or key in ("x", "m", "t"):
+                raise SystemExit(f"Duplicate or reserved control key {key!r}")
+            controls[key] = (target, value)
+    return controls
 
 
 GUARD = Path("/tmp/ur5e-isaac-wall-guard")
@@ -39,7 +82,7 @@ GUARD = Path("/tmp/ur5e-isaac-wall-guard")
 
 def check_guard():
     try:
-        state, _, stamp = GUARD.read_text().split()
+        state, pid, stamp = GUARD.read_text().split()
         age = time.monotonic() - float(stamp)
     except (OSError, ValueError):
         raise SystemExit("Isaac wall guard unavailable. Check /tmp/scene.log.")
@@ -47,6 +90,26 @@ def check_guard():
         raise SystemExit("Isaac wall guard stopped. Check /tmp/scene.log and reset the scene before retrying.")
     if state != "active" or not 0 <= age < 3:
         raise SystemExit("Isaac wall guard is starting or stale. Check /tmp/scene.log.")
+
+    return int(pid)
+
+
+@contextmanager
+def keyboard_contact():
+    """Release the Isaac contact exception on exit, including process death."""
+    pid = check_guard()
+    path = Path(f"/tmp/ur5e-keyboard-{pid}.lock")
+    try:
+        lock = path.open("r")
+    except FileNotFoundError:
+        raise SystemExit("Restart Isaac to load the keyboard contact rule.")
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another keyboard session is active.")
+        print("Simulated gripper/bin contact is warning-only during keyboard control.")
+        yield pid
 
 
 def positions(msg):
@@ -57,20 +120,52 @@ def positions(msg):
     return values
 
 
-def offset(pose, key):
-    if key in AXES:
-        axis, sign = AXES[key]
+FINGER_LINKS = {f"robotiq_85_{side}_{part}_link"
+                for side in ("left", "right")
+                for part in ("finger_tip", "finger", "inner_knuckle")}
+
+
+def octomap_only(contacts):
+    # Never accept an unexplained rejection, self contact or a mixed report.
+    return bool(contacts) and all(
+        (c.contact_body_1 == "<octomap>" and c.body_type_1 == c.WORLD_OBJECT
+         and c.body_type_2 == c.ROBOT_LINK)
+        or (c.contact_body_2 == "<octomap>" and c.body_type_2 == c.WORLD_OBJECT
+            and c.body_type_1 == c.ROBOT_LINK)
+        for c in contacts)
+
+
+def grasp_contacts_only(contacts, center):
+    """Accept only reported finger contacts near the grasp in this Isaac scene."""
+    if center is None or not contacts:
+        return False
+    for contact in contacts:
+        bodies = {contact.contact_body_1, contact.contact_body_2}
+        if (contact.header.frame_id != "world" or "<octomap>" not in bodies
+                or not bodies.intersection(FINGER_LINKS)):
+            return False
+        p = contact.position
+        if not (math.hypot(p.x-center.x, p.y-center.y) <= .05
+                and abs(p.z-center.z) <= .05 and p.z > .012):
+            return False
+        # Exclude the bin floor and walls with a voxel margin.
+        if .37 <= p.x <= .73 and .24 <= p.y <= .50 and p.z <= .105:
+            if not (.40 < p.x < .70 and .27 < p.y < .47 and p.z > .022):
+                return False
+    return True
+
+
+def offset(pose, target, change):
+    if target != "yaw":
         p = pose.position
-        setattr(p, axis, getattr(p, axis) + sign * .005)
-    elif key in ("q", "e"):
-        # Pre-multiply by a world Z rotation, preserving the actual tool tilt.
-        half = math.radians(1) * (1 if key == "q" else -1)
-        s, c = math.sin(half), math.cos(half)
-        q = pose.orientation
-        q.x, q.y = c*q.x-s*q.y, s*q.x+c*q.y
-        q.z, q.w = c*q.z+s*q.w, c*q.w-s*q.z
-    else:
-        raise ValueError("Unknown key")
+        setattr(p, target, getattr(p, target) + change / 1000)
+        return
+    # Pre-multiply by a world Z rotation, preserving the actual tool tilt.
+    half = math.radians(change) / 2
+    s, c = math.sin(half), math.cos(half)
+    q = pose.orientation
+    q.x, q.y = c*q.x-s*q.y, s*q.x+c*q.y
+    q.z, q.w = c*q.z+s*q.w, c*q.w-s*q.z
 
 
 @contextmanager
@@ -127,6 +222,7 @@ def encode_feeds():
 
 class Teleop:
     def __init__(self, node):
+        self.check_octomap = False
         self.node = node
         self.latest = self.command = None
         self.clients = {
@@ -169,11 +265,11 @@ class Teleop:
             raise RuntimeError("Missing /isaac_joint_commands. Check the motion window.")
         raise RuntimeError("No advancing /isaac_joint_states. Check Isaac playback.")
 
-    def call(self, client, request):
+    def call(self, client, request, timeout=4):
         if not client.wait_for_service(timeout_sec=3):
             raise RuntimeError(f"{client.srv_name} unavailable")
         future = client.call_async(request)
-        rclpy.spin_until_future_complete(self.node, future, timeout_sec=4)
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
         if not future.done():
             future.cancel()
             raise RuntimeError(f"{client.srv_name} timed out")
@@ -188,48 +284,170 @@ class Teleop:
             raise RuntimeError("Cannot determine tool pose")
         return fk.pose_stamped[0]
 
-    def step(self, key):
-        started = time.monotonic()
+    def home(self):
+        srdf = (Path(__file__).resolve().parents[1] / "classical/src" /
+                "ur5e_robotiq_moveit_config/config/ur5e_robotiq.srdf")
+        group = ET.parse(srdf).find("group_state[@group='ur_manipulator'][@name='home']")
+        if group is None:
+            raise RuntimeError("Missing UR5e home pose")
+        goal = {j.get("name"): float(j.get("value")) for j in group.findall("joint")}
+        if set(goal) != set(ARM) or not all(map(math.isfinite, goal.values())):
+            raise RuntimeError("Invalid UR5e home pose")
+
+        def at_home(state):
+            return all(abs(state[j] - goal[j]) < .02 for j in ARM)
+
+        msg = self.feedback()
+        current = positions(msg)
+        if at_home(current):
+            print("Arm already home.")
+            return
+        if not any(n.node_name == "ur5e_robotiq_system" for n in
+                   self.node.get_publishers_info_by_topic("/isaac_joint_commands")):
+            raise RuntimeError("Isaac controller bridge missing")
+        print("Planning arm motion to home. Space cancels.", flush=True)
+        client = self.node.create_client(GetMotionPlan, "/plan_kinematic_path")
+        req = GetMotionPlan.Request()
+        plan = req.motion_plan_request
+        plan.group_name = "ur_manipulator"
+        plan.start_state.is_diff = True
+        plan.start_state.joint_state = msg
+        plan.num_planning_attempts = 3
+        plan.allowed_planning_time = 5.
+        plan.max_velocity_scaling_factor = .2
+        plan.max_acceleration_scaling_factor = .2
+        # From the nearly straight reset pose, lift clear of the bin rim
+        # before folding the elbow. Validate both legs before dispatch.
+        targets = [goal]
+        if all(abs(current[j]) < .05 for j in ARM):
+            targets.insert(0, dict(current, shoulder_lift_joint=-.25))
+        combined = None
+        for target in targets:
+            plan.goal_constraints = [Constraints(joint_constraints=[
+                JointConstraint(joint_name=j, position=target[j], weight=1.,
+                                tolerance_above=.001, tolerance_below=.001) for j in ARM])]
+            result = self.call(client, req, timeout=10).motion_plan_response
+            path = result.trajectory.joint_trajectory
+            if result.error_code.val != 1 or not path.points or set(path.joint_names) != set(ARM):
+                raise RuntimeError(f"Home planning failed (MoveIt {result.error_code.val})")
+            if result.trajectory_start.attached_collision_objects:
+                raise RuntimeError("Cannot home with a MoveIt attachment")
+            end = dict(zip(path.joint_names, path.points[-1].positions))
+            if any(abs(end[j]-target[j]) > .02 for j in ARM):
+                raise RuntimeError("Unexpected home waypoint")
+            if combined is None:
+                combined = path
+            else:
+                if path.joint_names != combined.joint_names:
+                    raise RuntimeError("Inconsistent home trajectory joints")
+                stop = combined.points[-1].time_from_start
+                for point in path.points[1:]:
+                    dt = point.time_from_start
+                    carry, dt.nanosec = divmod(dt.nanosec + stop.nanosec, 10**9)
+                    dt.sec += stop.sec + carry
+                    combined.points.append(point)
+            plan.start_state.joint_state = JointState(
+                name=[*ARM, GRIP], position=[*(end[j] for j in ARM), current[GRIP]])
+        fresh = positions(self.feedback())
+        if any(abs(fresh[j]-current[j]) > .003 for j in (*ARM, GRIP)):
+            raise RuntimeError("Robot changed during home planning")
+        if interrupted():
+            raise SystemExit("Homing cancelled before dispatch.")
+        check_guard()
+        print("Moving arm home. Space cancels.", flush=True)
+        if not self.send(self.clients[ARM], FollowJointTrajectory.Goal(trajectory=combined)):
+            raise SystemExit("Homing cancelled.")
+        if not at_home(positions(self.feedback())):
+            raise RuntimeError("Home position not reached. Check Isaac.")
+        print("Home verified.")
+
+    def refresh_map(self):
+        """Rebuild MoveIt's shared map while stationary. Never replay a rejected key."""
+        self.feedback()
+        print("Refreshing OctoMap. Waiting for fresh depth...", flush=True)
+        clear = self.node.create_client(Empty, "/clear_octomap")
+        scene = self.node.create_client(GetPlanningScene, "/get_planning_scene")
+        clouds = []
+        sub = self.node.create_subscription(
+            PointCloud2, "/camera/depth_pcl_filtered",
+            lambda msg: clouds.append(msg.header.stamp) if msg.data else None,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        try:
+            self.call(clear, Empty.Request())
+            start = self.feedback().header.stamp
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                check_guard()
+                rclpy.spin_once(self.node, timeout_sec=.1)
+                if not clouds:
+                    continue
+                stamp = clouds[-1]
+                clouds.clear()
+                if (stamp.sec, stamp.nanosec) <= (start.sec, start.nanosec):
+                    continue
+                req = GetPlanningScene.Request()
+                req.components.components = req.components.OCTOMAP
+                if self.call(scene, req).scene.world.octomap.octomap.data:
+                    print("Map refreshed. Check the camera before the next step.")
+                    return
+            raise SystemExit("Fresh depth or OctoMap unavailable. Teleop stopped.")
+        finally:
+            self.node.destroy_subscription(sub)
+            self.node.destroy_client(scene)
+            self.node.destroy_client(clear)
+
+    def step(self, target, change):
         msg = self.feedback()
         current = positions(msg)
         check = GetStateValidity.Request()
         check.robot_state.is_diff = True
         check.robot_state.joint_state = msg
-        if key in ("o", "c"):
-            increment = .05
-            target = min(.7, max(0., current[GRIP] + (increment if key == "c" else -increment)))
-            print(f"Knuckle {current[GRIP]:.3f} -> {target:.3f} rad")
-            if abs(target-current[GRIP]) < .001:
-                print("Gripper already at requested limit.")
-                return
-            joints = (GRIP,)
-            desired = {GRIP: target}
-        elif key in JOG:
-            joint, change = JOG[key]
-            joints = ARM
+        reference = positions(self.command)
+        # A part between the jaws can prevent tracking the requested closure.
+        # This is a contact hint, not verification that a grasp succeeded.
+        gap = reference[GRIP] - current[GRIP]
+        loaded = current[GRIP] > .02 and .01 <= gap <= .15
+        contact_center = None
+        if target in (*ARM, GRIP):
+            joints = (GRIP,) if target == GRIP else ARM
             desired = current.copy()
-            desired[joint] += change
-            print(f"{joint} {current[joint]:.3f} -> {desired[joint]:.3f} rad")
+            desired[target] += change
+            if target == GRIP:
+                if change > 0 and gap > .02:
+                    print("Closure is resisted. Check the wrist camera. O opens the fingers.")
+                    return
+                if self.check_octomap:
+                    contact_center = self.tool(check.robot_state).pose.position
+                desired[target] = min(.7, max(0., desired[target]))
+                if abs(desired[target] - current[target]) < .001:
+                    print("Gripper already at requested limit.")
+                    return
         else:
             goal = self.tool(check.robot_state)
-            p = goal.pose.position
-            print(f"Current XYZ (m) {p.x:.4f} {p.y:.4f} {p.z:.4f}")
-            offset(goal.pose, key)
-            print(f"Target  XYZ (m) {p.x:.4f} {p.y:.4f} {p.z:.4f}",
-                  {"q": "yaw positive", "e": "yaw negative"}.get(key, ""))
+            # Keep the exception local to the initial grasp during short
+            # translations. Validate every sample including the endpoint.
+            if self.check_octomap and loaded and target in ("x", "y", "z") and abs(change) <= 20:
+                p = goal.pose.position
+                contact_center = type(p)(x=p.x, y=p.y, z=p.z)
+            elif self.check_octomap and target == "z" and change > 0 and current[GRIP] > .02:
+                start = self.call(self.valid, check)
+                p = goal.pose.position
+                if grasp_contacts_only(start.contacts, p):
+                    contact_center = type(p)(x=p.x, y=p.y, z=p.z)
+            offset(goal.pose, target, change)
             request = GetPositionIK.Request()
             ik = request.ik_request
             ik.group_name, ik.ik_link_name = "ur_manipulator", "grasp_tcp"
             ik.robot_state, ik.pose_stamped = check.robot_state, goal
             ik.timeout.nanosec = 200000000
-            ik.avoid_collisions = True
+            # IK cannot exclude voxels alone. Screen every sample below.
+            ik.avoid_collisions = self.check_octomap and contact_center is None
             result = self.call(self.ik, request)
             if result.error_code.val != 1:
-                raise ValueError(f"No collision-free IK solution (code {result.error_code.val})")
+                raise ValueError(f"No IK solution for this step (code {result.error_code.val})")
             joints = ARM
             desired = positions(result.solution.joint_state)
 
-        reference = positions(self.command)
         delta = {j: desired[j] - current[j] for j in joints}
         if max(map(abs, delta.values())) > .15:
             joint = max(delta, key=lambda j: abs(delta[j]))
@@ -237,8 +455,12 @@ class Teleop:
         # Preserve the small steady tracking offset under gravity on the arm.
         command = {j: reference[j] + delta[j] if joints == ARM else desired[j]
                    for j in joints}
-        if any(abs(reference[j]-current[j]) > .02 for j in joints):
-            raise ValueError("Controller reference too far from measured state")
+        # A grasped object can hold the fingers short of the commanded angle.
+        # Permit release from that measured angle, without squeezing further.
+        releasing = target == GRIP and change < 0 and reference[GRIP] > current[GRIP]
+        if not releasing and any(abs(reference[j]-current[j]) > .02 for j in joints):
+            joint = max(joints, key=lambda j: abs(reference[j]-current[j]))
+            raise ValueError(f"{joint} tracking error {reference[joint]-current[joint]:+.3f} rad")
         names = [*ARM, GRIP]
         samples = set()
         for end in (desired, command):
@@ -269,8 +491,14 @@ class Teleop:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("MoveIt path validation timed out")
                         rclpy.spin_once(self.node, timeout_sec=.05)
-                    if not future.result().valid:
-                        raise ValueError("MoveIt rejected an intermediate or final state")
+                    state = future.result()
+                    if state.valid:
+                        continue
+                    if not self.check_octomap and octomap_only(state.contacts):
+                        continue
+                    if not grasp_contacts_only(state.contacts, contact_center):
+                        pairs = {f"{c.contact_body_1} / {c.contact_body_2}" for c in state.contacts}
+                        raise ValueError("MoveIt rejected path. " + (", ".join(sorted(pairs)) or "No contact details"))
             finally:
                 for future in pending:
                     if not future.done():
@@ -293,19 +521,11 @@ class Teleop:
         action.trajectory.joint_names = list(joints)
         point = JointTrajectoryPoint(positions=[command[j] for j in joints],
                                      velocities=[0.]*len(joints))
-        point.time_from_start.nanosec = 600000000
+        point.time_from_start.sec, point.time_from_start.nanosec = divmod(round(STEP_SECONDS * 1e9), 10**9)
         action.trajectory.points = [point]
         check_guard()
-        print(f"Checks passed in {time.monotonic()-started:.2f} s. Sending step.", flush=True)
-        if not self.send(client, action):
-            return
-        check.robot_state.joint_state = self.feedback()
-        after = positions(check.robot_state.joint_state)
-        if joints == ARM:
-            p = self.tool(check.robot_state).pose.position
-            print(f"Measured XYZ (m) {p.x:.4f} {p.y:.4f} {p.z:.4f}")
-        else:
-            print(f"Measured knuckle {after[GRIP]:.3f} rad")
+        if self.send(client, action):
+            positions(self.feedback())
 
     def send(self, client, action):
         # Defer Ctrl+C until we have a handle to cancel.
@@ -322,7 +542,8 @@ class Teleop:
         if not handle.accepted:
             raise RuntimeError("Controller rejected step")
         result = handle.get_result_async()
-        deadline = time.monotonic()+20
+        duration = action.trajectory.points[-1].time_from_start
+        deadline = time.monotonic() + max(20., 5 * (duration.sec + duration.nanosec / 1e9))
         try:
             if stop:
                 raise KeyboardInterrupt
@@ -362,8 +583,11 @@ def interrupted():
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--fine", action="store_true", help="Accepted for compatibility. Fine steps are now standard.")
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=key_guide(keyboard_controls(False)))
+    parser.add_argument("--resume", action="store_true", help="Keep the current Isaac pose and skip startup homing.")
+    parser.add_argument("--fine", action="store_true", help="Use the smaller steps in CONTROLS.")
     parser.add_argument("--cameras-only", action="store_true", help="Publish JPEG views without keyboard control")
     args = parser.parse_args()
     if args.cameras_only:
@@ -385,10 +609,12 @@ def main():
     try:
         check_guard()
         robot = Teleop(node)
-        print("Fine steps 5 mm / 2 degrees / 0.05 rad")
+        controls = keyboard_controls(args.fine)
+        if not math.isfinite(STEP_SECONDS) or STEP_SECONDS <= 0:
+            raise SystemExit("STEP_SECONDS must be positive.")
         tty.setcbreak(0)
         print("Live Isaac Sim control. Tap one key at a time.")
-        print(HELP)
+        print(key_guide(controls))
         with camera_feeds():
             print("Connecting to Isaac and MoveIt...", flush=True)
             for service in (robot.fk, robot.ik, robot.valid):
@@ -398,26 +624,52 @@ def main():
                 if not client.wait_for_server(timeout_sec=5):
                     raise SystemExit("Trajectory controller unavailable. Check motion window.")
             try:
-                robot.feedback()
-            except RuntimeError as exc:
+                if args.resume:
+                    positions(robot.feedback())
+                    print("Resuming at the measured pose.")
+                else:
+                    robot.home()
+            except (ValueError, RuntimeError, OSError, ET.ParseError) as exc:
                 raise SystemExit(str(exc)) from exc
-            termios.tcflush(0, termios.TCIFLUSH)
-            while rclpy.ok():
-                print("Ready", flush=True)
-                raw = os.read(0, 1)
-                if raw in (b"", b"x", b"X", b"\x04"):
-                    break
-                if raw == b"\x1b":
-                    time.sleep(.05)
-                    termios.tcflush(0, termios.TCIFLUSH)
-                    continue
-                key = raw.decode("ascii", errors="ignore").lower()
-                if key in AXES or key in JOG or key in ("q", "e", "o", "c"):
+            with keyboard_contact() as pid:
+                termios.tcflush(0, termios.TCIFLUSH)
+                while rclpy.ok():
+                    prompt = "Ready | OctoMap " + ("ON" if robot.check_octomap else "OFF")
+                    print(prompt, end="", flush=True)
                     try:
-                        robot.step(key)
-                    except (ValueError, RuntimeError) as exc:
-                        print("Step rejected", exc)
-                    termios.tcflush(0, termios.TCIFLUSH)
+                        raw = os.read(0, 1)
+                    finally:
+                        print("\r" + " " * len(prompt) + "\r", end="", flush=True)
+                    if raw in (b"", b"x", b"X", b"\x04"):
+                        break
+                    if raw == b"\x1b":
+                        time.sleep(.05)
+                        termios.tcflush(0, termios.TCIFLUSH)
+                        continue
+                    key = raw.decode("ascii", errors="ignore").lower()
+                    if key == "?":
+                        print(key_guide(controls))
+                    elif key == "t":
+                        if check_guard() != pid:
+                            raise SystemExit("Isaac restarted. Reopen teleop.")
+                        robot.check_octomap = not robot.check_octomap
+                        termios.tcflush(0, termios.TCIFLUSH)
+                    elif key == "m":
+                        try:
+                            if check_guard() != pid:
+                                raise SystemExit("Isaac restarted. Reopen teleop.")
+                            robot.refresh_map()
+                        except RuntimeError as exc:
+                            raise SystemExit(f"Map refresh failed. {exc}") from exc
+                        termios.tcflush(0, termios.TCIFLUSH)
+                    elif key in controls:
+                        try:
+                            if check_guard() != pid:
+                                raise SystemExit("Isaac restarted. Reopen teleop.")
+                            robot.step(*controls[key])
+                        except (ValueError, RuntimeError) as exc:
+                            print("Step rejected", exc)
+                        termios.tcflush(0, termios.TCIFLUSH)
     except KeyboardInterrupt:
         print("Session interrupted. Check Isaac.")
     finally:

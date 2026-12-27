@@ -1,4 +1,5 @@
 """Isaac-only UR5e/bin contact watchdog. SI units, one report per physics step."""
+import fcntl
 import json
 import math
 import os
@@ -26,6 +27,19 @@ class ContactGuard:
         self.impulse = 0.
         self.touched = False
         self.steps = 0
+        self.teleop_lock = None
+        self.last_warning = -math.inf
+
+    def keyboard_active(self):
+        # Only a live keyboard process for this Isaac instance holds the lock.
+        if self.teleop_lock is None:
+            return False
+        try:
+            fcntl.flock(self.teleop_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(self.teleop_lock, fcntl.LOCK_UN)
+        return False
 
     def stop(self, reason):
         if not self.reason:
@@ -45,13 +59,21 @@ class ContactGuard:
         self.impulse = 0.
         self.touched = False
 
-    def contact(self, link, side, position, normal, impulse, separation):
+    def contact(self, link, side, position, normal, impulse, separation, *, pushing=False):
         if self.reason:
             return
         if not self.dt or not all(map(math.isfinite, (*position, *normal, *impulse, separation))):
             return self.stop("missing or invalid physics feedback")
         magnitude = math.hypot(*impulse)
         if separation > 0 and magnitude == 0:
+            return
+        if (not pushing and link.startswith(ROBOT + "robotiq_85_")
+                and self.keyboard_active()):
+            now = time.monotonic()
+            if now - self.last_warning >= 1.:
+                print(f"=== TELEOP BIN CONTACT {link} / {side} "
+                      f"{magnitude/self.dt:.2f} N ===", flush=True)
+                self.last_warning = now
             return
         if link not in TIPS or side not in FACES:
             return self.stop(f"forbidden contact {link} / {side}")
@@ -139,6 +161,7 @@ def install(stage):
     from omni.physx import get_physx_interface, get_physx_simulation_interface
 
     guard = ContactGuard()
+    guard.teleop_lock = Path(f"/tmp/ur5e-keyboard-{os.getpid()}.lock").open("a")
     push = PushGuard(guard)
     objects = {str(p.GetPath()) for p in stage.Traverse()
                if p.HasAPI(UsdPhysics.RigidBodyAPI) and not str(p.GetPath()).startswith(ROBOT)}
@@ -168,7 +191,7 @@ def install(stage):
                     for i in range(h.contact_data_offset, h.contact_data_offset + h.num_contact_data):
                         c = data[i]
                         guard.contact(link, wall[len(BIN):], tuple(c.position), tuple(c.normal),
-                                      tuple(c.impulse), c.separation)
+                                      tuple(c.impulse), c.separation, pushing=bool(push.token))
         except Exception as exc:
             guard.stop(f"contact report error: {exc}")
 
