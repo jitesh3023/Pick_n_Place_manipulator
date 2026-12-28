@@ -33,8 +33,35 @@ if Path(args.usd).resolve() == DEFAULT_USD.resolve():
     guard = install(omni.usd.get_context().get_stage())
     publish_status("starting")
     print("=== WALL GUARD: installed ===", flush=True)
-    add_wrist_camera(omni.usd.get_context().get_stage())
+    stage = omni.usd.get_context().get_stage()
+    add_wrist_camera(stage)
     print("=== WRIST CAMERA: /wrist_camera ===", flush=True)
+
+    # Share the joint-state graph's simulation clock and ROS context.
+    import omni.graph.core as og
+    import usdrt
+    from pxr import Usd
+
+    keys = og.Controller.Keys
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        og.Controller.edit("/Graph/ROS_JointStates", {
+            keys.CREATE_NODES: [
+                ("ObjectPose", "isaacsim.core.nodes.IsaacComputeTransformTree"),
+                ("PublishPose", "isaacsim.ros2.bridge.ROS2PublishTransformTree"),
+            ],
+            keys.SET_VALUES: [
+                ("ObjectPose.inputs:targetPrims", [usdrt.Sdf.Path("/World/red_cube")]),
+                ("PublishPose.inputs:topicName", "/ground_truth/objects"),
+            ],
+            keys.CONNECT: [
+                ("/Graph/ROS_JointStates/OnPlaybackTick.outputs:tick", "ObjectPose.inputs:execIn"),
+                ("ObjectPose.outputs:execOut", "PublishPose.inputs:execIn"),
+                ("/Graph/ROS_JointStates/ReadSimTime.outputs:simulationTime", "PublishPose.inputs:timeStamp"),
+                ("/Graph/ROS_JointStates/Context.outputs:context", "PublishPose.inputs:context"),
+                *[(f"ObjectPose.outputs:{field}", f"PublishPose.inputs:{field}")
+                  for field in ("parentFrames", "childFrames", "translations", "orientations")],
+            ],
+        })
 for _ in range(30):
     app.update()
 print(f"=== SCENE LOADED: {args.usd} ===", flush=True)
