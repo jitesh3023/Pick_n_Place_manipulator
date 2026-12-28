@@ -8,7 +8,7 @@ from reposition import show_shifts
 from push_feedback import recover
 from selection import select_next, show_selection
 from transfer import MissingObject, NoGrasp, ObservationBlocked, transfer_one, transfer_query
-from verification import center
+from verification import MissedPick, center
 
 
 def alternate_queries(source, groups, detections):
@@ -76,6 +76,7 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
     expected = None
     verified = 0
     pushed = set()
+    skipped = []
     while True:
         groups, labels, stamp = observe_scene(node, source, infer, frame)
         if previous_stamp is not None and stamp <= previous_stamp:
@@ -105,6 +106,15 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
             print(f"No visible depth candidates remain on {source}. Check for hidden objects.")
             return verified
         eligible = labels.copy()
+        # Scene IDs change on rescan. Keep missed picks as obstacles only.
+        for j, old in enumerate(skipped):
+            matches = [i for i, g in enumerate(groups) if g[0] == source
+                       and math.dist(center(g), center(old)) < .025]
+            if len(matches) != 1:
+                raise RuntimeError("Cannot track a skipped object. Check the scene.")
+            i = matches[0]
+            skipped[j] = groups[i]
+            eligible[i] = []
         # An ambiguous label must not become a fallback motion target.
         for i, (area, lo, hi) in enumerate(groups):
             if area == source and labels[i]:
@@ -177,6 +187,14 @@ def _run_goal(node, goal, grasp, execute, infer, frame, missing):
         if not execute:
             return verified
         picked = int(choice["id"][1:]) - 1
+        if isinstance(result, MissedPick):
+            print(f"Missed pick: {result.name} remained on {source}. Skipping for this goal.")
+            missing.append(result.name)
+            skipped.append(groups[picked])
+            expected = current
+            pending = [g for g in groups if g[0] == goal["destination"]]
+            previous_stamp = max(previous_stamp, result.stamp)
+            continue
         if isinstance(result, MissingObject):
             missing.append(result.name)
             print(f"Missing after release: {result.name}. Checking both areas before continuing.")

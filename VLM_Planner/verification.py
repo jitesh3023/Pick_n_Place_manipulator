@@ -1,9 +1,16 @@
 """Step 5: use two observations to check a single released object."""
+from dataclasses import dataclass
 import math
 import time
 
 from depth_inventory import depth_scan
 from inventory import fuse, scan
+
+
+@dataclass(frozen=True)
+class MissedPick:
+    name: str
+    stamp: float
 
 
 def center(group):
@@ -38,6 +45,11 @@ def check_observation(hit, groups, destination, before, index):
     if any(g[0] == destination and math.dist(center(g), center(hit)) < .025
            for g in before):
         raise ValueError("Destination already contained a similar-position cluster.")
+    check_dimensions(hit, original)
+
+
+def check_dimensions(hit, original):
+    area, lo, hi = hit
     # Compare height above each support and footprint diagonal across rotations.
     source_height = original[2][2] - (.010 if original[0] == "green bin" else 0.)
     final_height = hi[2] - (.010 if area == "green bin" else 0.)
@@ -52,15 +64,23 @@ def verify_placement(node, name, destination, before, index):
     for _ in range(2):
         time.sleep(.5)
         hit, stamp, groups = observe(node, name)
-        check_observation(hit, groups, destination, before, index)
+        original = before[index]
+        if hit[0] == original[0] and math.dist(center(hit), center(original)) < .025:
+            check_dimensions(hit, original)
+        else:
+            check_observation(hit, groups, destination, before, index)
         if previous is not None:
             earlier, start = previous
+            if earlier[0] != hit[0]:
+                raise ValueError("Object changed areas during verification.")
             if stamp - start < .2:
                 raise ValueError("Insufficient time between depth observations.")
             if (math.dist(center(earlier), center(hit)) > .008 or
                     abs(earlier[2][2]-hit[2][2]) > .005):
                 raise ValueError("Object position has not settled.")
         previous = hit, stamp
+    if hit[0] == original[0]:
+        return MissedPick(name, stamp)
     x, y = center(hit)
     print(f"Placement verified: {name} at {destination}, xy=({x:.3f}, {y:.3f}) m.")
     return True

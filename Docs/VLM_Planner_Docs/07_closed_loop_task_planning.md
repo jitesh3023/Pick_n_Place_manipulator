@@ -332,7 +332,7 @@ I answer `y` once after reviewing the direction, generator and maximum transfer 
 
 ### How the planner checks progress
 
-[goal_loop.py](../../VLM_Planner/goal_loop.py) keeps the original goal and generator. After a successful transfer it discards the selected scan ID. It expects each untouched source cluster to have a unique match within 25 mm of its previous center. Unexpected additions, missing objects or stale timestamps stop the loop. This bounds execution by the initial source count. Each cycle requires an explicit positive verification result. There are no automatic motion retries.
+[goal_loop.py](../../VLM_Planner/goal_loop.py) keeps the original goal and generator. After a successful transfer it discards the selected scan ID. It expects each untouched source cluster to have a unique match within 25 mm of its previous center. Unexpected additions, missing objects or stale timestamps stop the loop. This bounds execution by the initial source count. Only verified placements count toward completion. There are no automatic motion retries.
 
 The current scene exposed two perception issues. The fixed robot base produced a small depth cluster, so [depth_inventory.py](../../VLM_Planner/depth_inventory.py) excludes clusters wholly within 75 mm of the base origin. That region is a blind spot. When shadows confuse a description, the planner can try existing shape and colour aliases against the measured dimensions. A new detector response must still match depth before selection.
 
@@ -374,7 +374,10 @@ flowchart TD
     E --> F{"Open empty gripper, fresh scans and all other clusters accounted for?"}
     F -->|Yes| G["Continue with remaining objects under the original approval"]
     F -->|No| S["Stop and report uncertainty"]
-    B -->|Ambiguous, unstable or wrong location| S
+    B -->|Stable at original pickup site| H["Skip this object for the rest of the goal"]
+    D -->|Stable at original pickup site| H
+    H --> F
+    B -->|Ambiguous, unstable or unexpected location| S
     D -->|Other failure| S
 ```
 
@@ -386,7 +389,7 @@ The camera saw clear tabletop at (0.50, −0.20) m while MoveIt still tracked th
 
 ### Step 7 follow-up — missed tabletop cube pickup
 
-A completed trajectory can leave the object at its source. The loop stops when fresh RGB and depth show the cube still on the table. A subsequent blue cube preview showed fingertip targets 27–38 mm above the table, above the 25 mm cube center. The original contact was not recorded.
+A completed trajectory can leave the object at its source. The loop previously stopped when the cube stayed on the table. It now skips a missed pick when two fresh, stable RGB and depth observations match the original dimensions and source position within 25 mm. Two further scans must account for both areas, including the skipped object. It remains an obstacle and appears in the incomplete report. A new goal makes it eligible again. A subsequent blue cube preview showed fingertip targets 27–38 mm above the table, above the 25 mm cube center. The original contact was not recorded.
 
 The initial cube-only fix used a 15 mm fingertip target. The shared method below supersedes both that fix and the earlier sphere-only grasp refinement.
 

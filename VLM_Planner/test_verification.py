@@ -9,6 +9,14 @@ BIN = ("green bin", [.421, .381, .02], [.469, .474, .055])
 
 
 class VerificationTests(unittest.TestCase):
+    @patch("verification.time.sleep")
+    @patch("verification.observe")
+    def test_stable_miss(self, observe, sleep):
+        from verification import MissedPick
+        observe.side_effect = [(BIN, 1., [BIN]), (BIN, 1.5, [BIN])]
+        self.assertEqual(verify_placement(None, "orange sphere", "table", [BIN], 0),
+                         MissedPick("orange sphere", 1.5))
+
     def test_reverse(self):
         check_observation(TABLE, [TABLE], "table", [BIN], 0)
 

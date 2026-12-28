@@ -108,17 +108,17 @@ If the gripper is already positioned around an object, exit the old session with
 
 Tap C to close incrementally. Watch the wrist view and stop closing when the fingers grip the object. Use R to lift vertically and O to release. If the object prevents further closure, the controller reference can differ from the measured angle. Opening is still allowed in that case.
 
-When opening, closing, lifting from existing grasp contact or carrying in short translation steps, the keyboard controller accepts reported OctoMap contacts on finger, fingertip and inner knuckle links near the tool centre. The region extends 50 mm horizontally and 50 mm above and below the centre, excluding the table and bin boundaries. This geometric check cannot distinguish nearby objects or confirm a successful grasp. A measured knuckle angle above 0.02 rad and a closing command 0.01–0.15 rad ahead of it suggest that the fingers are meeting resistance. Only then does the carry exception apply to translations of at most 20 mm, including lowering. Check the wrist view because tracking lag can also cause this difference. Arm, gripper base and self collisions still block the step. Homing and rotation retain their normal checks. No global MoveIt collision settings change.
+Use the wrist view to confirm the grasp. Resistance at the fingers can also come from tracking lag.
 
 ### Placing a held object
 
-Move above an open part of the bin, then lower with F one step at a time. Watch both cameras for clearance. Tap O until the fingers release, then raise with R. If the fingers resist closure, stop pressing C. An OctoMap rejection involving the gripper base is outside the finger exception. Check the scene and approach from a clearer position.
+Move above an open part of the bin, then lower with F one step at a time. Watch both cameras for clearance. Tap O until the fingers release, then raise with R. If the fingers resist closure, stop pressing C.
 
-### Toggle OctoMap checks during Isaac teleoperation
+### Toggle gripper contact checks
 
-Every keyboard session starts at `Ready | OctoMap OFF`. Tap **T** to enable OctoMap checks for manual steps. Tap **T** again to disable them. T sends no motion and never clears the shared map.
+Each session starts with `Gripper OctoMap OFF`. Manual steps allow Robotiq contact with detected objects, the green bin and depth voxels above 1 cm. Arm, self and table checks remain active. Homing uses normal collision checks.
 
-With checks off, manual steps can pass through obstacles represented only by depth voxels, including the table or bin. Watch both cameras and move one step at a time. The simulator still models physical collisions. The controller still rejects reported self-collisions, named obstacles, mixed contacts and unexplained path failures. Tracking checks, joint step limits and startup homing are unchanged.
+Tap **T** for stricter checks. A narrow exception remains for finger contact within 50 mm of the tool centre during grasping and short carries. Tap **T** again to restore the default. T sends no motion and leaves the shared map intact.
 
 ### Refreshing a stale collision map
 
@@ -128,9 +128,7 @@ Wait for `Map refreshed` and `Ready`, then retry one key. M sends no movement an
 
 ## Touching the green bin in Isaac Sim
 
-After homing, the keyboard session allows Robotiq gripper contact with the green bin. Isaac still simulates contact and logs `TELEOP BIN CONTACT` in `/tmp/scene.log`. Contact alone no longer pauses the cameras. MoveIt still checks the path and can reject a step into the wall.
-
-Move clear of the bin before exiting. Closing the keyboard session restores the normal wall guard, even if the terminal closes unexpectedly. The camera-only command and startup homing do not enable the exception. Arm contact can still stop playback. Run other pipelines only after exiting teleoperation.
+Isaac logs Robotiq contact with the bin as `GRIPPER BIN CONTACT` in `/tmp/scene.log` across all three pipelines. Physical contact still applies. Arm contact can still stop playback. Move clear before exiting and close teleoperation before running another pipeline.
 
 ## If every key stops working
 

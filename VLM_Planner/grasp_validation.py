@@ -4,6 +4,7 @@ from grasp_geometry import opening_angle, required_opening, support_height
 from time import monotonic
 from tempfile import NamedTemporaryFile
 
+import re
 import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_share_path
@@ -111,6 +112,18 @@ class Validator:
                 wall.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[width, depth, .095])]
                 wall.primitive_poses = [Pose()]
                 self.scene.apply_collision_object(wall)
+        # The private screening scene does not inherit MTC task stages.
+        self.contact_matrix = self.scene.allowed_collision_matrix
+        self.hand_links = set()
+        if any(info.node_name == "ur5e_robotiq_system" for info in
+               self.node.get_publishers_info_by_topic("/isaac_joint_commands")):
+            self.hand_links = set(re.findall(r'<link\s+name="(robotiq_85_[^"]+)"', self.xml))
+            targets = {"<octomap>", "green_bin", "green_bin_please",
+                       "bin_wall_left", "bin_wall_right", "bin_wall_front", "bin_wall_back"}
+            targets.update(o.id for o in snapshot.world.collision_objects
+                           if o.type.db == "ur5e_detector")
+            for name in targets:
+                self.allow_hand(name)
         self.state = RobotState(self.model)
         self.state.set_to_default_values()
         self.names = self.model.get_joint_model_group(GROUP).active_joint_model_names
@@ -118,6 +131,14 @@ class Validator:
         held = [a.object.id for a in snapshot.robot_state.attached_collision_objects]
         if held:
             self.node.get_logger().warn(f'Live attachments {held}. Hypothetical empty gripper preview only.')
+
+    def allow_hand(self, name):
+        if not name or name in ("table", "preview_table", "floor", "workbench", "tabletop"):
+            return
+        if name.endswith("_link") or name.startswith("base_link"):
+            return
+        for link in self.hand_links:
+            self.contact_matrix.set_entry(link, name, True)
 
     def positions(self, joints):
         values = dict(zip(joints.name, joints.position))
@@ -186,7 +207,7 @@ class Validator:
                     (rot.Inverse() * PyKDL.Rotation(*actual[:3, :3].flatten().tolist())).GetRotAngle()[0] > .01):
                 return 'FK mismatch'
             res = CollisionResult()
-            self.scene.check_collision(collision, res, self.state)
+            self.scene.check_collision(collision, res, self.state, self.contact_matrix)
             if res.collision:
                 if path is not None:
                     return f"collision at waypoint {index+1}"
@@ -204,6 +225,7 @@ class Validator:
                         raise ValueError("Invalid tabletop grasp box")
                     if self.scene.apply_collision_object(box) is False:
                         raise RuntimeError("Could not add target to grasp screening scene")
+                    self.allow_hand(box.id)
                     return
             remaining = until - monotonic()
             if remaining <= 0:
@@ -226,7 +248,7 @@ class Validator:
             angle = self.set_opening(gap) if xyz is not None else 0.
             result = self.check(pose, deadline)
             # Recheck the entire approach at full opening if a tight gap
-            # collides on the table. Never waive an OctoMap collision.
+            # collides on the table. Keep the table collision check.
             if (isinstance(result, str) and result.startswith("collision") and gap < .085
                     and xyz is not None and support_height(xyz) == 0 and monotonic() < deadline):
                 gap = .085

@@ -413,6 +413,8 @@ class ObjectDetector(Node):
         obj = CollisionObject()
         obj.header = pose.header
         obj.id = object_id
+        obj.type.db = "ur5e_detector"
+        obj.type.key = object_id
         obj.pose = pose.pose
         box = SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x, size.y, size.z])
         obj.primitives.append(box)

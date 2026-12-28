@@ -131,6 +131,7 @@ def run_push(node, data, plan_only, retrieval_bin):
         planner.max_velocity_scaling_factor = min(node.velocity_scaling, .05 if planner is cart else .2)
         planner.max_acceleration_scaling_factor = min(node.acceleration_scaling, .1)
     task.add(stages.CurrentState("current"))
+    node._isaac_contacts(task)
     scene = stages.ModifyPlanningScene("bin and neighbours")
     existing, err = node._scene_objects()
     if existing is None:
@@ -163,21 +164,10 @@ def run_push(node, data, plan_only, retrieval_bin):
     q.x, q.y, q.z, q.w = PyKDL.Rotation(*pose[:3, :3].flatten().tolist()).GetQuaternion()
     goal.pose.position.x, goal.pose.position.y, goal.pose.position.z = points[0].tolist()
     move("above target", node.arm, goal, pipe, frame)
-    tips = [f"robotiq_85_{side}_finger_tip_link" for side in ("left", "right")]
-
-    def contact_window(enabled):
-        # Inside the inspected bin, the explicit depth cells in retrieval_bin
-        # still protect every neighbour, the floor and all four walls.
-        stage = stages.ModifyPlanningScene("begin fingertip contact" if enabled else "end fingertip contact")
-        stage.allowCollisions("<octomap>", tips, enabled)
-        task.add(stage)
-
     last = points[0]
     for j, phase in enumerate(phases):
         if j+1 < len(phases) and phases[j+1] == phase:
             continue
-        if phase == "approach":
-            contact_window(True)
         vector = points[j]-last
         length = float(np.linalg.norm(vector))
         direction = Vector3Stamped()
@@ -190,8 +180,6 @@ def run_push(node, data, plan_only, retrieval_bin):
         stage.setDirection(direction)
         task.add(stage)
         last = points[j]
-        if phase == "withdrawal":
-            contact_window(False)
     if closed:
         move("release fingers", "gripper", "open", joint)
     move("return home", node.arm, "home", pipe)

@@ -401,6 +401,29 @@ class PickPlaceNode(Node):
             return None, err
         return {o.id: o for o in res.scene.world.collision_objects}, ""
 
+    def _isaac_contacts(self, task, boxes=(), target=None):
+        """Task-local permissions. Never add arm or support links to these pairs."""
+        if not self.get_parameter("use_sim_time").value:
+            return
+        existing, err = self._scene_objects()
+        if existing is None:
+            raise RuntimeError(err)
+        bins = {"green_bin", "green_bin_please"}
+        items = {box.id for box in [*existing.values(), *boxes]
+                 if box.type.db == "ur5e_detector"}
+        if target:
+            items.add(target)
+        items -= bins | {"table", "preview_table", "floor", "workbench", "tabletop"}
+        links = set(re.findall(r'<link\s+name="([^"]+)"', self.get_parameter("robot_description").value))
+        if items & links:
+            raise ValueError("Object ID conflicts with a robot link")
+        stage = stages.ModifyPlanningScene("Isaac gripper and payload contacts")
+        for name in sorted(bins | {OCTOMAP}):
+            stage.allowCollisions(name, self.hand_links + sorted(items), True)
+        for name in sorted(items):
+            stage.allowCollisions(name, self.hand_links + sorted(items - {name}), True)
+        task.add(stage)
+
     def _support(self, query):
         # A plane has no detector box. Use the original scene's floor drop point.
         surface = query.strip().removeprefix("the ")
@@ -595,6 +618,7 @@ class PickPlaceNode(Node):
                     return False, reason + ". No motion requested."
                 candidates = []
             box = CollisionObject(id=result.object_id, header=result.pose.header, pose=result.pose.pose)
+            box.type.db, box.type.key = "ur5e_detector", result.object_id
             size = result.size
             box.primitives = [SolidPrimitive(type=SolidPrimitive.BOX, dimensions=[size.x,size.y,size.z])]
             box.primitive_poses = [PoseStamped().pose]
@@ -708,6 +732,7 @@ class PickPlaceNode(Node):
             joint_planner.max_velocity_scaling_factor = self.velocity_scaling
             joint_planner.max_acceleration_scaling_factor = self.acceleration_scaling
             task.add(stages.CurrentState("current"))
+            self._isaac_contacts(task, boxes)
             scene = stages.ModifyPlanningScene("bin and contents")
             if "green_bin_please" in existing:
                 scene.removeObject("green_bin_please")
@@ -1013,6 +1038,8 @@ class PickPlaceNode(Node):
         retrieval = False
         if learned:
             candidates, boxes, held, clearance_goal, retrieval, pregrasp = learned
+        self._isaac_contacts(task, boxes if learned else (),
+                             obj_id if op in ("hold", "transfer", "place") else None)
         settle_ball = retrieval and obj_id in ("orange_sphere", "orange_ball")
         if retrieval:
             existing, err = self._scene_objects()
@@ -1161,9 +1188,10 @@ class PickPlaceNode(Node):
             place_ik.properties.configureInitFrom(INTERFACE, ["target_pose"])
             place.add(place_ik)
             place.add(gripper("release", "open"))
-            forbid = stages.ModifyPlanningScene("forbid hand vs object")
-            forbid.allowCollisions(obj_id, self.hand_links, False)
-            place.add(forbid)
+            if not self.get_parameter("use_sim_time").value:
+                forbid = stages.ModifyPlanningScene("forbid hand vs object")
+                forbid.allowCollisions(obj_id, self.hand_links, False)
+                place.add(forbid)
             detach = stages.ModifyPlanningScene("detach object")
             detach.detachObject(obj_id, self.hand_frame)
             place.add(detach)

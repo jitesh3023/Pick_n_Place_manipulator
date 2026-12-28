@@ -59,7 +59,7 @@ def key_guide(controls):
     for target, (minus, plus, _, _, unit) in CONTROLS.items():
         down, up = actions[target]
         lines.append(f"{minus.upper()}  {down:<26} {plus.upper()}  {up:<26} {controls[plus][1]:g} {unit}")
-    lines.append("T toggle OctoMap checks | M refresh map | ? show keys")
+    lines.append("T toggle gripper OctoMap checks | M refresh map | ? show keys")
     lines.append(f"{STEP_SECONDS:g} s per step | Space request cancel | X exit")
     return "\n".join(lines)
 
@@ -96,7 +96,7 @@ def check_guard():
 
 @contextmanager
 def keyboard_contact():
-    """Release the Isaac contact exception on exit, including process death."""
+    """Keep keyboard control exclusive to one session per Isaac process."""
     pid = check_guard()
     path = Path(f"/tmp/ur5e-keyboard-{pid}.lock")
     try:
@@ -108,7 +108,7 @@ def keyboard_contact():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Another keyboard session is active.")
-        print("Simulated gripper/bin contact is warning-only during keyboard control.")
+        print("Isaac allows gripper/bin contact. Arm collision checks stay active.")
         yield pid
 
 
@@ -125,14 +125,26 @@ FINGER_LINKS = {f"robotiq_85_{side}_{part}_link"
                 for part in ("finger_tip", "finger", "inner_knuckle")}
 
 
-def octomap_only(contacts):
-    # Never accept an unexplained rejection, self contact or a mixed report.
-    return bool(contacts) and all(
-        (c.contact_body_1 == "<octomap>" and c.body_type_1 == c.WORLD_OBJECT
-         and c.body_type_2 == c.ROBOT_LINK)
-        or (c.contact_body_2 == "<octomap>" and c.body_type_2 == c.WORLD_OBJECT
-            and c.body_type_1 == c.ROBOT_LINK)
-        for c in contacts)
+def gripper_contacts_only(contacts, objects, *, allow_voxels):
+    """Restrict manual contact to the hand, never the UR arm or table."""
+    if not contacts:
+        return False
+    for c in contacts:
+        if (c.body_type_1, c.body_type_2) == (c.WORLD_OBJECT, c.ROBOT_LINK):
+            world, link = c.contact_body_1, c.contact_body_2
+        elif (c.body_type_2, c.body_type_1) == (c.WORLD_OBJECT, c.ROBOT_LINK):
+            world, link = c.contact_body_2, c.contact_body_1
+        else:
+            return False
+        if not link.startswith("robotiq_85_"):
+            return False
+        if world == "<octomap>":
+            # Keep the table plane and its 1 cm voxel layer protected.
+            if not allow_voxels or c.header.frame_id != "world" or not c.position.z > .01:
+                return False
+        elif world not in objects:
+            return False
+    return True
 
 
 def grasp_contacts_only(contacts, center):
@@ -223,6 +235,7 @@ def encode_feeds():
 class Teleop:
     def __init__(self, node):
         self.check_octomap = False
+        self.scene_client = node.create_client(GetPlanningScene, "/get_planning_scene")
         self.node = node
         self.latest = self.command = None
         self.clients = {
@@ -476,6 +489,8 @@ class Teleop:
         # Send independent samples together, still requiring every reply.
         if not self.valid.wait_for_service(timeout_sec=2):
             raise RuntimeError("MoveIt validation unavailable")
+        objects = {"green_bin", "green_bin_please"}
+        queried_objects = False
         samples = list(samples)
         deadline = time.monotonic() + 4
         for start in range(0, len(samples), 4):
@@ -494,7 +509,17 @@ class Teleop:
                     state = future.result()
                     if state.valid:
                         continue
-                    if not self.check_octomap and octomap_only(state.contacts):
+                    if not queried_objects and any(
+                            "<octomap>" not in (c.contact_body_1, c.contact_body_2)
+                            for c in state.contacts):
+                        query = GetPlanningScene.Request()
+                        query.components.components = query.components.WORLD_OBJECT_GEOMETRY
+                        scene = self.call(self.scene_client, query).scene
+                        objects.update(o.id for o in scene.world.collision_objects
+                                       if o.type.db == "ur5e_detector" and o.id not in
+                                       ("table", "floor", "workbench", "tabletop", "preview_table"))
+                        queried_objects = True
+                    if gripper_contacts_only(state.contacts, objects, allow_voxels=not self.check_octomap):
                         continue
                     if not grasp_contacts_only(state.contacts, contact_center):
                         pairs = {f"{c.contact_body_1} / {c.contact_body_2}" for c in state.contacts}
@@ -634,7 +659,7 @@ def main():
             with keyboard_contact() as pid:
                 termios.tcflush(0, termios.TCIFLUSH)
                 while rclpy.ok():
-                    prompt = "Ready | OctoMap " + ("ON" if robot.check_octomap else "OFF")
+                    prompt = "Ready | Gripper OctoMap " + ("ON" if robot.check_octomap else "OFF")
                     print(prompt, end="", flush=True)
                     try:
                         raw = os.read(0, 1)

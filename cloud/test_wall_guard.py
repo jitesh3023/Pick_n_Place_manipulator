@@ -20,6 +20,15 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.guard.reason)
         self.assertAlmostEqual(self.guard.elapsed, .01)
 
+    def test_isaac_bin_contact(self):
+        self.guard = ContactGuard(allow_gripper_contact=True)
+        self.guard.step(.01)
+        for part in ("base_link", "left_finger_link", "right_finger_tip_link"):
+            self.touch(link=ROBOT+"robotiq_85_"+part, side="right")
+        self.assertFalse(self.guard.reason)
+        self.touch(link=ROBOT+"wrist_3_link")
+        self.assertTrue(self.guard.reason)
+
     def test_forbidden_contacts(self):
         for event in (dict(link=ROBOT+"wrist_3_link"), dict(side="floor"),
                       dict(z=.095), dict(x=.38), dict(force=float("nan")),

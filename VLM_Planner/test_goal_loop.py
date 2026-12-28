@@ -28,6 +28,18 @@ class GoalLoopTests(unittest.TestCase):
     def run_goal(self, execute=True):
         return run_goal(None, self.goal, "mtc", execute, self.infer, None)
 
+    def test_miss_skipped_across_reordered_bin_scans(self):
+        from verification import MissedPick
+        self.goal.update(source="green bin", destination="table")
+        other = item(.6, "green bin")
+        self.observe_scene.side_effect = [scene([BIN, other], 1), scene([other, BIN], 3),
+                                          scene([BIN, A], 5)]
+        self.depth_scan.return_value = ([other, BIN], 4)
+        self.transfer_one.side_effect = [MissedPick("orange sphere", 2), True]
+        self.assertEqual(run_goal(None, self.goal, "graspgenx", True, self.infer, None), 1)
+        self.assertEqual(self.transfer_one.call_count, 2)
+        self.confirm.assert_called_once()
+
     def test_screening_fallback_only_before_motion(self):
         from transfer import NoGrasp
         self.observe_scene.return_value = scene([A, B], 1)

@@ -18,6 +18,12 @@ Both pipelines use Grounding DINO by default for open-vocabulary object detectio
 | Recovery | Operator decides how to retry | The planner can try another candidate or a wrist-camera view. Guarded repositioning is experimental |
 | Entry point | [Classical CLI](cloud/task_cli.py) | [VLM planner](VLM_Planner/plan.sh) with GraspGenX selected |
 
+## Isaac Sim contact rules
+
+Classical and VLM pick-and-place plans allow the Robotiq gripper and carried objects to touch detected objects, the green bin and OctoMap voxels. Voxels have no object labels, so this allowance can also cover unrelated obstacles represented only by depth. Arm and self-collision checks, named table checks, grasp clearance tests and guarded push limits remain active.
+
+[VLA keyboard control](Docs/VLA_Learning_Docs/02_control_the_robot.md) allows gripper contact by default and keeps a table-height check. Press **T** for stricter checks. Isaac still simulates physical contact in all three pipelines. Gripper contact with the bin logs a warning.
+
 ## New RunPod checklist for the UR5e pick and place
 
 Use this guide from start to finish each time you create a pod on the existing network volume. It assumes the project, setup scripts and Isaac Sim environment are already on that volume. You only need Foxglove Studio and SSH on the laptop. Local Isaac Sim and RViz can stay closed.
