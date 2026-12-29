@@ -549,7 +549,7 @@ class PickPlaceNode(Node):
             self.get_logger().info("Empty filtered frame. Verified raw table depth and scene geometry.")
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
-    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None):
+    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=False):
         obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
         obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
         retrieval = obj.endswith(" from the green bin")
@@ -585,7 +585,10 @@ class PickPlaceNode(Node):
                 with self.received:
                     self.selections.clear()
                     self.openings.clear()
-                result, err = self._call(self.detect_client, DetectObject.Request(query=query, dry_run=True), 60.)
+                if ground_truth:
+                    result, err = self._ground_truth_cube(), ""
+                else:
+                    result, err = self._call(self.detect_client, DetectObject.Request(query=query, dry_run=True), 60.)
                 if not result or not result.success:
                     return False, err if not result else result.message
                 if result.pose.header.frame_id != "world":
@@ -771,9 +774,46 @@ class PickPlaceNode(Node):
         return False, "No collision-free wrist observation pose. Object reported as blocked."
 
     # ---------- service ----------
+    def _ground_truth_cube(self):
+        """Use a fresh Isaac transform in the same box format as the detector."""
+        from rclpy.wait_for_message import wait_for_message
+        from tf2_msgs.msg import TFMessage
+
+        # Keep this one-shot subscription outside the task executor.
+        reader = rclpy.create_node("expert_cube_reader")
+        try:
+            ok, msg = wait_for_message(TFMessage, reader, "/ground_truth/objects",
+                                       qos_profile=qos_profile_sensor_data, time_to_wait=5.)
+        finally:
+            reader.destroy_node()
+        if not ok:
+            raise RuntimeError("No fresh Isaac object poses.")
+        cube, = [t for t in msg.transforms if t.child_frame_id == "red_cube"
+                 and t.header.frame_id == "world"]
+        xyz = cube.transform.translation
+        if not (.299 <= xyz.x <= .681 and -.321 <= xyz.y <= .091 and abs(xyz.z-.025) < .002):
+            raise ValueError("Red cube outside randomized tabletop area.")
+        result = DetectObject.Response(success=True, object_id="red_cube")
+        result.pose.header = cube.header
+        pos = result.pose.pose.position
+        pos.x, pos.y, pos.z = xyz.x, xyz.y, xyz.z
+        result.pose.pose.orientation = cube.transform.rotation
+        result.size.x = result.size.y = result.size.z = .05
+        return result
+
     def _on_request(self, req, res):
         self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
+        if text == "isaac_ground_truth red_cube":
+            if not self.guard_session:
+                res.message = "Requires an active Isaac Sim wall guard."
+                return res
+            try:
+                res.success, res.message = self._transfer(
+                    "red cube", "green bin", req.plan_only, use_graspgenx=False, ground_truth=True)
+            except Exception as exc:
+                res.message = f"Isaac transfer failed: {exc}"
+            return res
         if text.startswith("inventory_push "):
             try:
                 from push_task import run_push
