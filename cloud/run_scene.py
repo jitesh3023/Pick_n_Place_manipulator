@@ -1,5 +1,5 @@
 """Load an Isaac Sim scene headless on the pod, enable the ROS 2 bridge and press Play."""
-import argparse, time
+import argparse, sys, time
 from pathlib import Path
 from isaacsim import SimulationApp
 
@@ -29,6 +29,8 @@ while is_stage_loading():
 guard = None
 if Path(args.usd).resolve() == DEFAULT_USD.resolve():
     from wall_guard import install, publish_status
+    sys.path.insert(0, str(REPO))
+    from VLA_Learning import randomize_object
     from wrist_camera import add_wrist_camera
     guard = install(omni.usd.get_context().get_stage())
     publish_status("starting")
@@ -50,7 +52,8 @@ if Path(args.usd).resolve() == DEFAULT_USD.resolve():
                 ("PublishPose", "isaacsim.ros2.bridge.ROS2PublishTransformTree"),
             ],
             keys.SET_VALUES: [
-                ("ObjectPose.inputs:targetPrims", [usdrt.Sdf.Path("/World/red_cube")]),
+                ("ObjectPose.inputs:targetPrims", [usdrt.Sdf.Path(f"/World/{name}")
+                                                  for name in randomize_object.OBJECTS]),
                 ("PublishPose.inputs:topicName", "/ground_truth/objects"),
             ],
             keys.CONNECT: [
@@ -70,6 +73,7 @@ timeline = omni.timeline.get_timeline_interface()
 timeline.play()
 print("=== PLAYING (Ctrl+C to stop) ===", flush=True)
 
+object_node = randomize_object.start() if guard else None
 last = time.time()
 heartbeat = last_step = 0
 try:
@@ -82,6 +86,8 @@ try:
                 # A paused trajectory must never resume on a Play command.
                 while app.is_running():
                     time.sleep(.2)
+            if guard.steps:
+                randomize_object.rclpy.spin_once(object_node, timeout_sec=0.)
             if guard.steps > last_step and time.monotonic() - heartbeat > .2:
                 publish_status("active")
                 heartbeat, last_step = time.monotonic(), guard.steps
@@ -92,5 +98,7 @@ except KeyboardInterrupt:
     pass
 if guard:
     publish_status("stopped")
+    object_node.destroy_node()
+    randomize_object.rclpy.try_shutdown()
 timeline.stop()
 app.close()
