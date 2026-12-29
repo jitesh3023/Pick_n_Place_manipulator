@@ -2,7 +2,7 @@
 
 [Workflow](01_workflow.md)
 
-## Step 1 — Read live object poses
+## Step 1 — Read live object poses - GROUND TRUTH
 
 The default Isaac scene publishes the five movable objects’ live poses on `/ground_truth/objects`. After launching the updated scene, run
 
@@ -15,7 +15,7 @@ At startup, look for `child_frame_id: red_cube` and a translation near (0.500, �
 
 The demonstrator will use this pose for planning and placement checks. SmolVLA will receive camera views, joint state and the instruction. This step records no episodes.
 
-## Step 2 — Randomize all five objects
+## Step 2 — Randomize all five objects - RANDOMIZATION
 
 Use [randomize_object.py](../../VLA_Learning/randomize_object.py) from the repository root. Keep Isaac playing, the arm idle and the object released. Source ROS once per terminal.
 
@@ -30,7 +30,7 @@ The script samples object centers within X = 0.30–0.68 m and Y = −0.32–0.0
 
 The printed coordinates are targets. Isaac clears velocities and releases the objects 10 mm above those targets. Use Step 1 to check settled poses. This step sends no arm commands and records no episodes.
 
-## Step 3 — Run one autonomous red-cube transfer
+## Step 3 — Run one autonomous red-cube transfer - SINGLE AUTONOMOUS TRANSFER
 
 With Isaac playing and the motion and task windows running, leave the arm idle with the gripper open and empty. Run from the repository root. This immediately randomizes the scene and commands simulated motion.
 
@@ -42,6 +42,59 @@ source classical/install/setup.bash
 
 1. [collect.py](../../VLA_Learning/collect.py) checks the gripper, randomizes all five objects and waits for the red cube to settle.
 2. The Isaac-only `isaac_ground_truth red_cube` request on `/pick_place` reads a fresh world pose from `/ground_truth/objects`. MTC uses the known 50 mm cube size and generates the grasp. Depth still supplies the collision map and free bin location. Grounding DINO, Qwen and GraspGenX are skipped.
-3. MTC picks, releases and returns home. The script checks the gripper again and verifies the cube using fresh simulator poses. The center must stay within 1 mm of a reference position for 0.25 simulated seconds, inside the bin with a 25 mm wall margin and at 35 ± 3 mm above world zero.
+3. MTC picks up the red cube, releases it over the green bin and returns the arm home.
 
-The script exits after one attempt. A failed plan, execution or verification returns a nonzero exit code. Check Isaac before retrying, especially after a timeout. Recording starts in a later step.
+### Placement verification
+
+After MTC reports success, `collect.py` requires all three checks to pass.
+
+1. **Gripper open and empty.** `check_hand()` verifies that the absolute knuckle angle is below 0.02 rad and MoveIt reports no attached objects.
+2. **Red cube settled.** `settled_cube()` reads fresh poses from `/ground_truth/objects`. The cube’s center must stay within 1 mm of a reference position for 0.25 simulated seconds.
+3. **Red cube inside the green bin.** The settled center must fall within these world-coordinate bounds.
+   - **X** — 0.415–0.685 m, allowing 25 mm for the cube’s half-width at either side wall.
+   - **Y** — 0.285–0.455 m, allowing the same clearance at the front and back walls.
+   - **Z** — 0.032–0.038 m, consistent with the cube resting on the bin floor.
+
+The script exits after one attempt. A failed plan, execution or verification returns a nonzero exit code. Check Isaac before retrying, especially after a timeout. Use Step 4 to record verified transfers.
+
+## Step 4 — Record successful episodes
+
+Run [recorder.py](../../VLA_Learning/recorder.py) from the repository root with Isaac, motion and task running. Start with an idle arm and an open, empty gripper. Enter `1` for a first recording. Entering a number authorizes simulated motion for the entire batch.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source classical/install/setup.bash
+PYTHONPATH="/workspace/envs/recorder:$PYTHONPATH" /usr/bin/python3 VLA_Learning/recorder.py
+```
+
+Each run creates a new local LeRobotDataset v3.0 directory under `/workspace/recordings/ur5e_red_cube_YYYYMMDD_HHMMSS`. Nothing is uploaded.
+
+1. Enter the number of **successful episodes** to save.
+2. The recorder calls `collect.run()` for each attempt. It randomizes all five objects and records the red-cube transfer, including the return home.
+3. The recorder trims the initial planning wait and saves only verified transfers with complete synchronized samples. It discards a failed placement, an incomplete recording or a plan explicitly rejected before motion, then tries a new layout.
+4. Collection stops at the requested count or after three consecutive discarded attempts. Timeouts, missing services, uncertain motion and gripper errors stop the run immediately. Check Isaac before starting again.
+
+### What gets saved
+
+Samples use a 10 Hz simulation-time grid. Each stream contributes its nearest message within 18 ms of each sample time. LeRobot timestamps start at zero for each episode.
+
+| Feature | ROS source | Contents |
+|---|---|---|
+| `observation.images.overhead` | `/camera/rgb` | 640 × 480 RGB video |
+| `observation.images.wrist` | `/wrist_camera/rgb` | 640 × 480 RGB video |
+| `observation.state` | `/joint_states` | Seven measured positions in radians |
+| `action` | `/isaac_joint_commands` | Seven absolute position targets in radians |
+| `task` | One instruction per episode | For example, “Lift the red cube and drop it in the bin.” |
+
+The recorder shuffles 50 paraphrases in `INSTRUCTIONS` and uses each once before reshuffling. A single run of 50 successful episodes covers all 50. Discarded attempts consume no instruction. Every frame in an episode shares the same wording. The text labels the demonstration after verification. MTC always performs the same red-cube transfer.
+
+Both vectors use shoulder pan, shoulder lift, elbow, wrists 1–3 and left gripper knuckle, in that order. Ground-truth poses are used only for the expert and verification.
+
+### Dependencies on a new volume
+
+The current pod already has the recorder dependencies. On a matching Jazzy image with system PyTorch, torchvision and torchcodec, install the dataset dependencies once in a separate directory.
+
+```bash
+uv pip install --target /workspace/envs/recorder --no-deps lerobot==0.7.1
+uv pip install --target /workspace/envs/recorder datasets==4.8.4 dill==0.3.8 multiprocess==0.70.16 'av>=15,<16' draccus gymnasium einops 'opencv-python-headless>=4.10,<4.15' safetensors termcolor 'numpy<2.6' 'pandas<3.2' pyarrow==21.0.0 'huggingface-hub>=1.31,<2' jsonlines
+```
