@@ -1,5 +1,6 @@
-"""Record verified single-object transfers in a new local LeRobot dataset."""
+"""Record verified single-object transfers in a new or existing local LeRobot dataset."""
 import argparse
+import json
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -7,14 +8,14 @@ import random
 import time
 
 import numpy as np
+import pyarrow.parquet as pq
 import rclpy
 from lerobot.configs.video import RGBEncoderConfig
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from sensor_msgs.msg import Image, JointState
 
 import collect
-from randomize_object import OBJECTS, REGIONS, reset_service
-from std_srvs.srv import SetBool
+from randomize_object import OBJECTS, REGIONS
 
 FPS = 10
 MAX_FAILURES = 3
@@ -75,6 +76,41 @@ JOINTS = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
 CAMERAS = {"observation.images.overhead": "/camera/rgb",
            "observation.images.wrist": "/wrist_camera/rgb"}
 JOINT_TOPICS = {"observation.state": "/joint_states", "action": "/isaac_joint_commands"}
+
+
+def resume_state(root, target):
+    """Read a finalized local dataset before opening any writers or moving the arm."""
+    info_path = root / "meta/info.json"
+    if not info_path.is_file():
+        raise SystemExit(f"No dataset metadata at {info_path}")
+    info = json.loads(info_path.read_text())
+    features = info["features"]
+    if (info["robot_type"] != "ur5e_robotiq" or info["fps"] != FPS
+            or any(features.get(k, {}).get("names") != JOINTS for k in JOINT_TOPICS)
+            or any(features.get(k, {}).get("shape") != [480, 640, 3] for k in CAMERAS)):
+        raise SystemExit("Dataset robot, frame rate or features do not match this recorder.")
+    saved = info["total_episodes"]
+    if not saved:
+        raise SystemExit("No completed episodes in this dataset. Start a new recording.")
+    episodes = pq.read_table(root / "meta/episodes", columns=["episode_index", "tasks", "length"])
+    episodes = episodes.sort_by("episode_index").to_pydict()
+    if (episodes["episode_index"] != list(range(saved))
+            or sum(episodes["length"]) != info["total_frames"]
+            or pq.read_table(root / "data", columns=["index"]).num_rows != info["total_frames"]):
+        raise SystemExit("Inconsistent episode or frame counts. Dataset left unchanged.")
+    for key in CAMERAS:
+        if not any((root / "videos" / key).rglob("*.mp4")):
+            raise SystemExit(f"Missing video stream for {key}.")
+    instructions = instructions_for(target)
+    remaining = []
+    for labels in episodes["tasks"]:
+        if not remaining:
+            remaining = list(instructions)
+        if len(labels) != 1 or labels[0] not in remaining:
+            raise SystemExit("Unexpected or repeated instruction. Check the target and dataset.")
+        remaining.remove(labels[0])
+    random.shuffle(remaining)
+    return saved, remaining
 
 
 def create_dataset(root):
@@ -156,14 +192,20 @@ def instructions_for(target):
     return phrases
 
 
-def record_episodes(count, dataset, target="red_cube"):
-    saved = failures = attempts = 0
-    remaining = []
+def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=None):
+    failures = attempts = 0
+    remaining = list(remaining or [])
     regions = []
     while saved < count:
         attempts += 1
         if not regions:
             regions = [name for name, quota in REGIONS.items() for _ in range(quota)]
+            # Approximate only the unfinished cycle. Episode 1 used an interior slot.
+            cycle = len(regions)
+            if saved % cycle:
+                if saved < cycle:
+                    regions.remove("interior")
+                regions = random.sample(regions, cycle - saved % cycle)
         # Retry the original scene until saved. It uses one interior slot.
         region = "original" if saved == 0 else random.choice(regions)
         print(f"Episode {saved + 1}/{count}, attempt {attempts}, region {region}", flush=True)
@@ -194,26 +236,55 @@ def record_episodes(count, dataset, target="red_cube"):
         failures = 0
         print(f"Saved {saved}/{count} ({len(samples)} frames).", flush=True)
         del samples, sample
-    print(f"Completed {saved} episodes in {attempts} attempts.")
+    print(f"Completed {saved} episodes. Attempts this session: {attempts}.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", nargs="?", choices=OBJECTS, default="red_cube")
-    target = parser.parse_args().target
-    print(f"Recording {target} transfers into the green bin.")
-    answer = input("How many successful episodes? ").strip()
+    parser.add_argument("target", nargs="?", choices=OBJECTS)
+    parser.add_argument("--resume", type=Path, metavar="DATASET", help="Append to a local recording")
+    args = parser.parse_args()
+    saved, remaining = 0, []
+    if args.resume:
+        root = args.resume.resolve()
+        target = next((name for name in OBJECTS if root.name.startswith(f"ur5e_{name}_")), None)
+        if not target or (args.target and args.target != target):
+            parser.error("Dataset folder must match the recorded object.")
+        saved, remaining = resume_state(root, target)
+        print(f"Resuming {target} at {root}. Already saved: {saved}.")
+        if saved % sum(REGIONS.values()):
+            print("Previous regions unavailable. Remaining region quotas are approximate.")
+        prompt = "Desired total successful episodes (including saved episodes)? "
+    else:
+        target = args.target or "red_cube"
+        print(f"Recording {target} transfers into the green bin.")
+        prompt = "How many successful episodes? "
+    answer = input(prompt).strip()
     if not answer.isdecimal() or int(answer) < 1:
         raise SystemExit("Enter a positive whole number.")
-    root = Path("/workspace/recordings") / datetime.now().strftime(f"ur5e_{target}_%Y%m%d_%H%M%S")
+    count = int(answer)
+    if count <= saved:
+        print(f"Already saved {saved}. No changes made.")
+        return
+    if not args.resume:
+        root = Path("/workspace/recordings") / datetime.now().strftime(f"ur5e_{target}_%Y%m%d_%H%M%S")
     print(f"Dataset: {root}", flush=True)
-    dataset = create_dataset(root)
     rclpy.init()
     try:
-        record_episodes(int(answer), dataset, target)
+        if args.resume:
+            dataset = LeRobotDataset.resume(
+                repo_id="local/" + root.name, root=root,
+                rgb_encoder=RGBEncoderConfig(vcodec="h264"), image_writer_threads=4)
+        else:
+            dataset = create_dataset(root)
+        try:
+            if dataset.meta.total_episodes != saved:
+                raise SystemExit("Episode count changed. Check for another recorder.")
+            record_episodes(count, dataset, target, saved=saved, remaining=remaining)
+        finally:
+            dataset.finalize()
     finally:
         rclpy.try_shutdown()
-        dataset.finalize()
 
 
 if __name__ == "__main__":

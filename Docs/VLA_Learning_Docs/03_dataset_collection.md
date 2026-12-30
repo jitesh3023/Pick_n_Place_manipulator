@@ -71,7 +71,21 @@ At **How many successful episodes?**, enter `50` and press Enter to start simula
 
 For targets other than the red cube, the planner shuffles all valid 5 mm grid points on the visible bin floor after checking object size, wall clearance and occupancy. It can try up to four separated points if planning fails. The same point can be selected in different episodes. Red-cube runs keep the original placement preference.
 
-Each run creates a new local dataset in `/workspace/recordings/ur5e_<target>_YYYYMMDD_HHMMSS`.
+Each new run creates a local dataset in `/workspace/recordings/ur5e_<target>_YYYYMMDD_HHMMSS`.
+
+### Resume an interrupted batch
+
+Once the previous recorder has exited, use its dataset directory. Keep Isaac playing with the arm idle and the gripper open and empty.
+
+```bash
+bash VLA_Learning/start_recorder.sh --resume /workspace/recordings/ur5e_yellow_cylinder_20261230_210826
+```
+
+You can omit the object argument when using `--resume`. [recorder.py](../../VLA_Learning/recorder.py) checks whether the dataset folder name starts with `ur5e_<object>_` for any supported object. In this example, `ur5e_yellow_cylinder_20261230_210826` matches the prefix `ur5e_yellow_cylinder_`, so the recorder selects `yellow_cylinder`. The timestamp plays no part in the match.
+
+Before recording, the recorder checks that the saved instructions belong to that object. It stops if the prefix is unrecognized, an explicitly supplied object conflicts with the folder name, or the saved instructions fail validation.
+
+Enter the **final total**. With 39 saved, enter `50` to append 11 episodes starting at episode 40. A total at or below the saved count exits without recording. The recorder skips the original scene and uses the remaining instructions in the current cycle. Prior starting regions were never recorded, so the region mix after resuming a partial cycle is approximate.
 
 ### What gets saved
 
