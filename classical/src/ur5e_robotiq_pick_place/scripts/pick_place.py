@@ -201,17 +201,23 @@ def add_release_pause(solution):
     raise RuntimeError("Missing sphere release trajectory. No motion requested.")
 
 
-def cuboid_grasps(block):
+def cuboid_grasps(block, *, centered=False):
     sx, sy, _ = block.primitives[0].dimensions
     q = block.pose.orientation
     yaw = 2 * math.atan2(q.z, q.w) + (math.pi/2 if sy > sx else 0.)
     span = max(0., max(sx, sy)/2 - .011)
-    for shift in (0., span, -span, .8*span, -.8*span):
-        for flip in (math.pi/2, -math.pi/2, math.pi/2+.18, math.pi/2-.18, math.pi/2+.32, math.pi/2-.32):
+    # TCP X is the closing axis. Only the 45 mm width fits the 85 mm jaws.
+    shifts = (0.,) if centered else (0., span, -span, .8*span, -.8*span)
+    flips = (math.pi/2, -math.pi/2)
+    if not centered:
+        flips += (math.pi/2+.18, math.pi/2-.18, math.pi/2+.32, math.pi/2-.32)
+    for shift in shifts:
+        for flip in flips:
             pose = PoseStamped(header=block.header, pose=copy.deepcopy(block.pose))
             pose.pose.position.x += shift * math.cos(yaw)
             pose.pose.position.y += shift * math.sin(yaw)
             rot = pose.pose.orientation
+            rot.x = rot.y = 0.
             rot.z, rot.w = math.sin((yaw+flip)/2), math.cos((yaw+flip)/2)
             yield pose
 
@@ -1161,12 +1167,11 @@ class PickPlaceNode(Node):
                     generator.setMonitoredStage(open_hand)
                     grasps.add(generator)
                 grasp_frame = hand_frame
-            elif retrieval and obj_id == "purple_block":
-                # Try the two ends as well as the centre when a neighbor
-                # blocks the open fingers. Keep the pads on the long faces.
+            elif learned and obj_id == "purple_block":
+                # Only bin retrieval needs offset grasps to clear nearby objects.
                 block = next(box for box in boxes if box.id == obj_id)
                 grasps = core.Alternatives("cuboid grasp positions")
-                for index, pose in enumerate(cuboid_grasps(block)):
+                for index, pose in enumerate(cuboid_grasps(block, centered=not retrieval)):
                     generator = stages.GeneratePose(f"cuboid grasp {index}")
                     generator.pose = pose
                     generator.setMonitoredStage(open_hand)
