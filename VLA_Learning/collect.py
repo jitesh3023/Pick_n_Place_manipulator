@@ -31,8 +31,11 @@ def run(node, recording=None, region=None):
 
     # 2. Set up the scene and wait for the cube to settle.
     original = region == "original"
-    print("Restoring original scene..." if original else "Randomizing objects...", flush=True)
-    call(node, reset, SetBool.Request(data=True))
+    if original and original_scene(node):
+        print("Using the existing original scene.", flush=True)
+    else:
+        print("Restoring original scene..." if original else "Randomizing objects...", flush=True)
+        call(node, reset, SetBool.Request(data=True))
     x, y, _ = settled_cube(node)
     if original and math.dist((x, y), OBJECTS["red_cube"][0][:2]) > .001:
         raise AttemptFailed("Cube moved from its original position. No motion requested.")
@@ -77,6 +80,26 @@ def check_hand(node, scene):
     angle = joints.get("robotiq_85_left_knuckle_joint", math.inf)
     if state.attached_collision_objects or not abs(angle) < 0.02:
         raise SystemExit("Expected an open, empty gripper. Check Isaac.")
+
+
+def original_scene(node):
+    """Reuse the untouched scene when all five world poses match the USD layout."""
+    ok, frame = wait_for_message(TFMessage, node, "/ground_truth/objects",
+                                 qos_profile=qos_profile_sensor_data, time_to_wait=3)
+    if not ok:
+        raise SystemExit("No fresh object poses to verify the original scene.")
+    poses = {t.child_frame_id: t.transform for t in frame.transforms
+             if t.header.frame_id == "world"}
+    for name, (target, _) in OBJECTS.items():
+        if name not in poses:
+            return False
+        p = poses[name].translation
+        # Allow 1 mm for settling and 1 degree from the initial orientation.
+        if not math.dist((p.x, p.y, p.z), target) <= .001:
+            return False
+        if name != "orange_ball" and not abs(poses[name].rotation.w) >= math.cos(math.radians(.5)):
+            return False
+    return True
 
 
 def settled_cube(node):
