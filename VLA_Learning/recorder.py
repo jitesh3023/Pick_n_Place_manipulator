@@ -1,4 +1,5 @@
-"""Record verified red-cube transfers in a new local LeRobot dataset."""
+"""Record verified single-object transfers in a new local LeRobot dataset."""
+import argparse
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +13,8 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from sensor_msgs.msg import Image, JointState
 
 import collect
-from randomize_object import REGIONS
+from randomize_object import OBJECTS, REGIONS, reset_service
+from std_srvs.srv import SetBool
 
 FPS = 10
 MAX_FAILURES = 3
@@ -142,7 +144,19 @@ def demonstration(frames):
     return samples
 
 
-def record_episodes(count, dataset):
+def instructions_for(target):
+    if target == "red_cube":
+        return INSTRUCTIONS
+    color, shape = target.split("_")
+    phrases = []
+    for text in INSTRUCTIONS:
+        text = text.replace("Of the cubes", "Of the objects")
+        text = text.replace("red block", "red cube").replace("cube", shape)
+        phrases.append(text.replace("red", color).replace("Red", color.capitalize()))
+    return phrases
+
+
+def record_episodes(count, dataset, target="red_cube"):
     saved = failures = attempts = 0
     remaining = []
     regions = []
@@ -156,7 +170,7 @@ def record_episodes(count, dataset):
         frames = {}
         node = rclpy.create_node("recorder")
         try:
-            collect.run(node, record(node, frames), region=region)
+            collect.run(node, record(node, frames), region=region, target=target)
             samples = demonstration(frames)
         except collect.AttemptFailed as exc:
             failures += 1
@@ -168,7 +182,7 @@ def record_episodes(count, dataset):
             node.destroy_node()
         # Use every phrasing once per shuffled cycle of verified episodes.
         if not remaining:
-            remaining = list(INSTRUCTIONS)
+            remaining = list(instructions_for(target))
             random.shuffle(remaining)
         instruction = remaining.pop()
         print(f"Saving {len(samples)} frames: {instruction}", flush=True)
@@ -184,15 +198,19 @@ def record_episodes(count, dataset):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", nargs="?", choices=OBJECTS, default="red_cube")
+    target = parser.parse_args().target
+    print(f"Recording {target} transfers into the green bin.")
     answer = input("How many successful episodes? ").strip()
     if not answer.isdecimal() or int(answer) < 1:
         raise SystemExit("Enter a positive whole number.")
-    root = Path("/workspace/recordings") / datetime.now().strftime("ur5e_red_cube_%Y%m%d_%H%M%S")
+    root = Path("/workspace/recordings") / datetime.now().strftime(f"ur5e_{target}_%Y%m%d_%H%M%S")
     print(f"Dataset: {root}", flush=True)
     dataset = create_dataset(root)
     rclpy.init()
     try:
-        record_episodes(int(answer), dataset)
+        record_episodes(int(answer), dataset, target)
     finally:
         rclpy.try_shutdown()
         dataset.finalize()

@@ -24,7 +24,7 @@ source /opt/ros/jazzy/setup.bash
 /usr/bin/python3 VLA_Learning/randomize_object.py
 ```
 
-Each run randomizes the red cube, blue cube, yellow cylinder, orange ball and purple block together. The first planned episodes will target only the red cube. The other four objects provide visual distractions.
+Each run randomizes the red cube, blue cube, yellow cylinder, orange ball and purple block together. The recorder selects one target per batch. The other four objects provide visual distractions.
 
 The script samples object centers within X = 0.24–0.71 m and Y = −0.45–0.165 m, at a horizontal distance of 0.30–0.74 m from the world origin. MTC checks grasp feasibility during planning. It reserves 50 mm around the red cube and 15 mm between other objects using their rectangular footprints. Isaac checks the full layout before moving any object. If no clear layout is found, the scene stays unchanged.
 
@@ -62,12 +62,16 @@ The script exits after one attempt. A failed plan, execution or verification ret
 With Isaac Sim, motion and task running, start with the arm idle and the gripper open and empty. From the repository root, run the recorder once.
 
 ```bash
-bash VLA_Learning/start_recorder.sh
+bash VLA_Learning/start_recorder.sh blue_cube
 ```
 
-At **How many successful episodes?**, enter `50` and press Enter to start simulated motion. The first episode restores all five objects to their original Isaac positions and counts as one interior red-cube transfer. The recorder retries that layout until it succeeds or the run stops. For the remaining 49 episodes it randomizes all five objects. It stops after 50 successes, three consecutive discarded attempts or a fatal error.
+Choose `blue_cube`, `yellow_cylinder`, `orange_ball`, `purple_block` or `red_cube`. Omitting the argument selects the red cube.
 
-Each run creates a new local dataset in `/workspace/recordings/ur5e_red_cube_YYYYMMDD_HHMMSS`.
+At **How many successful episodes?**, enter `50` and press Enter to start simulated motion. The first episode restores all five objects to their original Isaac positions and uses one interior slot in the batch. The recorder retries that layout until it succeeds or the run stops. For the remaining 49 episodes it randomizes all five objects. It stops after 50 successes, three consecutive discarded attempts or a fatal error.
+
+For targets other than the red cube, the planner shuffles all valid 5 mm grid points on the visible bin floor after checking object size, wall clearance and occupancy. It can try up to four separated points if planning fails. The same point can be selected in different episodes. Red-cube runs keep the original placement preference.
+
+Each run creates a new local dataset in `/workspace/recordings/ur5e_<target>_YYYYMMDD_HHMMSS`.
 
 ### What gets saved
 
@@ -81,7 +85,7 @@ Samples use a 10 Hz simulation-time grid. Each stream contributes its nearest me
 | `action` | `/isaac_joint_commands` | Seven absolute position targets in radians |
 | `task` | One instruction per episode | For example, “Lift the red cube and drop it in the bin.” |
 
-The recorder shuffles 50 paraphrases in `INSTRUCTIONS` and uses each once before reshuffling. A single run of 50 successful episodes covers all 50. Discarded attempts consume no instruction. Every frame in an episode shares the same wording. The text labels the demonstration after verification. MTC always performs the same red-cube transfer.
+The recorder shuffles 50 paraphrases in `INSTRUCTIONS` and uses each once before reshuffling. A single run of 50 successful episodes covers all 50. Discarded attempts consume no instruction. Every frame in an episode shares the same wording. The text labels the demonstration after verification. MTC uses the selected target throughout the batch.
 
 Both vectors use shoulder pan, shoulder lift, elbow, wrists 1–3 and left gripper knuckle, in that order. Ground-truth poses are used only for the expert and verification.
 

@@ -19,9 +19,9 @@ class AttemptFailed(RuntimeError):
     """Only retry when no motion started or a completed transfer missed the bin."""
 
 
-def run(node, recording=None, region=None):
+def run(node, recording=None, region=None, target="red_cube"):
     pick = node.create_client(PickPlace, "/pick_place")
-    reset = node.create_client(SetBool, reset_service(region))
+    reset = node.create_client(SetBool, reset_service(region, target))
     scene = node.create_client(GetPlanningScene, "/get_planning_scene")
 
     # 1. Check readiness before changing the scene.
@@ -29,31 +29,35 @@ def run(node, recording=None, region=None):
         raise SystemExit("Start the Isaac MTC task window first.")
     check_hand(node, scene)
 
-    # 2. Set up the scene and wait for the cube to settle.
+    # 2. Set up the scene and wait for the target to settle.
     original = region == "original"
     if original and original_scene(node):
         print("Using the existing original scene.", flush=True)
     else:
         print("Restoring original scene..." if original else "Randomizing objects...", flush=True)
         call(node, reset, SetBool.Request(data=True))
-    x, y, _ = settled_cube(node)
-    if original and math.dist((x, y), OBJECTS["red_cube"][0][:2]) > .001:
-        raise AttemptFailed("Cube moved from its original position. No motion requested.")
+    x, y, _ = settled_object(node, target)
+    if original and math.dist((x, y), OBJECTS[target][0][:2]) > .001:
+        raise AttemptFailed("Target moved from its original position. No motion requested.")
     if region and not original and region_for(x, y) != region:
-        raise AttemptFailed(f"Cube settled outside {region}. No motion requested.")
+        raise AttemptFailed(f"Target settled outside {region}. No motion requested.")
 
-    # 3. Let MTC read the cube pose and execute one transfer.
-    print("Moving the red cube into the green bin...", flush=True)
-    request = PickPlace.Request(instruction="isaac_ground_truth red_cube", plan_only=False)
+    # 3. Let MTC read the object pose and execute one transfer.
+    print(f"Moving the {target} into the green bin...", flush=True)
+    request = PickPlace.Request(instruction=f"isaac_ground_truth {target}", plan_only=False)
     with recording if recording is not None else nullcontext():
         call(node, pick, request, timeout=750)
 
-    # 4. Verify release and the cube center, allowing for its 25 mm half-width.
+    # 4. Verify the measured resting position separately from the planned release.
     check_hand(node, scene)
-    x, y, z = settled_cube(node)
-    if not (0.415 <= x <= 0.685 and 0.285 <= y <= 0.455 and 0.032 <= z <= 0.038):
-        raise AttemptFailed("Failed: red cube did not settle inside the green bin.")
-    print("Success: red cube verified in the green bin.")
+    x, y, z = settled_object(node, target)
+    (_, _, half_height), (hx, hy) = OBJECTS[target]
+    if target == "purple_block":
+        hx = hy = math.hypot(hx, hy)  # conservative for arbitrary landing yaw
+    if not (.39+hx <= x <= .71-hx and .26+hy <= y <= .48-hy
+            and abs(z - (.010 + half_height)) <= .003):
+        raise AttemptFailed(f"Failed: {target} did not settle inside the green bin.")
+    print(f"Success: {target} verified in the green bin.")
 
 
 def call(node, client, request, timeout=10):
@@ -102,7 +106,7 @@ def original_scene(node):
     return True
 
 
-def settled_cube(node):
+def settled_object(node, target):
     """Require less than 1 mm of movement over 0.25 simulated seconds."""
     anchor = None
     deadline = time.monotonic() + 15
@@ -112,7 +116,7 @@ def settled_cube(node):
         if not ok:
             continue
         for t in frame.transforms:
-            if t.child_frame_id != "red_cube" or t.header.frame_id != "world":
+            if t.child_frame_id != target or t.header.frame_id != "world":
                 continue
             p = t.transform.translation
             xyz = (p.x, p.y, p.z)
@@ -120,9 +124,9 @@ def settled_cube(node):
             if anchor is None or math.dist(anchor, xyz) > 0.001:
                 anchor, start = xyz, stamp
             elif stamp - start >= 0.25:
-                print(f"Red cube ({p.x:.3f}, {p.y:.3f}, {p.z:.3f}) m")
+                print(f"{target} ({p.x:.3f}, {p.y:.3f}, {p.z:.3f}) m")
                 return xyz
-    raise SystemExit("No settled red cube in fresh ground truth.")
+    raise SystemExit(f"No settled {target} in fresh ground truth.")
 
 
 if __name__ == "__main__":

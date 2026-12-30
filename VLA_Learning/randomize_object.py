@@ -23,7 +23,9 @@ REGIONS = {"interior": 30, "left": 3, "right": 3, "bottom": 3, "top": 3,
            "bottom_left": 2, "bottom_right": 2, "top_left": 2, "top_right": 2}
 
 
-def reset_service(region):
+def reset_service(region, target="red_cube"):
+    if target != "red_cube" and region in REGIONS:
+        return f"{SERVICE}/{target}/{region}"
     return SERVICE if region is None else f"{SERVICE}/{region}"
 
 
@@ -48,15 +50,17 @@ def sample_axis(bounds, low, high, region):
     return random.uniform(a+BAND, b-BAND)
 
 
-def layout(blocked, region=None):
+def layout(blocked, region=None, target="red_cube"):
     if region == "original":
         if any(blocked(*xyz, *half) for xyz, half in OBJECTS.values()):
             return None
         return {name: xyz for name, (xyz, _) in OBJECTS.items()}
 
     targets = {}
-    for name, ((_, _, z), (hx, hy)) in OBJECTS.items():
-        requested = region if name == "red_cube" else None
+    # Place the requested object first so distractors cannot occupy its region.
+    for name in sorted(OBJECTS, key=lambda name: name != target):
+        (_, _, z), (hx, hy) = OBJECTS[name]
+        requested = region if name == target else None
         for _ in range(100):
             x = sample_axis(X_RANGE, "left", "right", requested)
             y = sample_axis(Y_RANGE, "bottom", "top", requested)
@@ -65,7 +69,7 @@ def layout(blocked, region=None):
                 continue
             for other, (ox, oy, _) in targets.items():
                 dx, dy = OBJECTS[other][1]
-                gap = .05 if "red_cube" in (name, other) else .015
+                gap = .05 if target in (name, other) else .015
                 if abs(x-ox) < hx+dx+gap and abs(y-oy) < hy+dy+gap:
                     break
             else:
@@ -99,9 +103,9 @@ def start():
                           carb.Float3(x, y, z+.011), carb.Float4(0, 0, 0, 1), check, False)
         return bool(hits)
 
-    def place(request, response, *, region=None):
+    def place(request, response, *, region=None, target="red_cube"):
         # The service name selects the layout.
-        targets = layout(blocked, region)
+        targets = layout(blocked, region, target)
         if not targets:
             response.message = "No clear layout. Scene unchanged."
             return response
@@ -118,8 +122,11 @@ def start():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("object_reset")
     node.create_service(SetBool, SERVICE, place)
-    for region in ("original", *REGIONS):
-        node.create_service(SetBool, reset_service(region), partial(place, region=region))
+    node.create_service(SetBool, reset_service("original"), partial(place, region="original"))
+    for target in OBJECTS:
+        for region in REGIONS:
+            node.create_service(SetBool, reset_service(region, target),
+                                partial(place, region=region, target=target))
     return node
 
 def main():

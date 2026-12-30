@@ -14,4 +14,4 @@ import lerobot.utils.import_utils as deps
 deps._transformers_available = False
 import recorder
 recorder.main()
-'
+' "$@"

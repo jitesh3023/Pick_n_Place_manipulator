@@ -15,6 +15,7 @@ from pathlib import Path
 import copy
 import math
 import json
+import random
 import re
 import sys
 import threading
@@ -57,6 +58,12 @@ BIN_NAMES = {"bin", "box", "container", "box container", "green bin", "green box
 BIN_X, BIN_Y, BIN_HEIGHT = .55, .37, .095
 BIN_WIDTH, BIN_DEPTH, WALL = .34, .24, .01
 HX, HY = BIN_WIDTH / 2 - WALL, BIN_DEPTH / 2 - WALL
+# World-aligned dimensions in metres in the default Isaac scene.
+ISAAC_SIZES = {
+    "red_cube": (.05, .05, .05), "blue_cube": (.05, .05, .05),
+    "yellow_cylinder": (.056, .056, .079), "orange_ball": (.061, .061, .061),
+    "purple_block": (.095, .045, .045),
+}
 GRID = .005
 SLOT_X, SLOT_Y = HX - .055, HY - .055
 DROP_GAP = .04
@@ -71,7 +78,7 @@ for vertical, dy in (("top", SLOT_Y), ("bottom", -SLOT_Y)):
                 BIN_TARGETS[name] = (BIN_X + dx, BIN_Y + dy)
 
 
-def free_bin_targets(points, target, footprint, obj_id):
+def free_bin_targets(points, target, footprint, obj_id, *, randomize=False):
     """Find a visible patch of the bin floor in world coordinates."""
     sx, sy = footprint
     if not all(math.isfinite(d) and d > 0 for d in footprint):
@@ -115,8 +122,13 @@ def free_bin_targets(points, target, footprint, obj_id):
     if not options:
         raise ValueError(f"No visible free floor space for this object in {target}. Check the bin and camera.")
     # Keep distinct regions so a failed connection doesn't just move 5 mm.
+    # Shuffle the full feasible grid before reducing it to planning alternatives.
+    if randomize:
+        random.shuffle(options)
+    else:
+        options.sort()
     targets = []
-    for _, _, dx, dy in sorted(options):
+    for _, _, dx, dy in options:
         point = (BIN_X + dx, BIN_Y + dy, height)
         if all(math.dist(point, other) >= .05 for other in targets):
             targets.append(point)
@@ -549,7 +561,7 @@ class PickPlaceNode(Node):
             self.get_logger().info("Empty filtered frame. Verified raw table depth and scene geometry.")
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
-    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=False):
+    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=None):
         obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
         obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
         retrieval = obj.endswith(" from the green bin")
@@ -586,7 +598,7 @@ class PickPlaceNode(Node):
                     self.selections.clear()
                     self.openings.clear()
                 if ground_truth:
-                    result, err = self._ground_truth_cube(), ""
+                    result, err = self._ground_truth_object(ground_truth), ""
                 else:
                     result, err = self._call(self.detect_client, DetectObject.Request(query=query, dry_run=True), 60.)
                 if not result or not result.success:
@@ -662,7 +674,8 @@ class PickPlaceNode(Node):
         adaptive = use_graspgenx and retrieval
         if candidates or not adaptive:
             ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
-                                     destination=target, footprint=(size.x, size.y))
+                                     destination=target, footprint=(size.x, size.y),
+                                     random_drop=ground_truth is not None and ground_truth != "red_cube")
             # Recover only when nothing has moved.
             if ok or not adaptive or NO_PLAN not in msg:
                 return ok, f"{label}: {msg}"
@@ -774,7 +787,7 @@ class PickPlaceNode(Node):
         return False, "No collision-free wrist observation pose. Object reported as blocked."
 
     # ---------- service ----------
-    def _ground_truth_cube(self):
+    def _ground_truth_object(self, object_id):
         """Use a fresh Isaac transform in the same box format as the detector."""
         from rclpy.wait_for_message import wait_for_message
         from tf2_msgs.msg import TFMessage
@@ -788,32 +801,40 @@ class PickPlaceNode(Node):
             reader.destroy_node()
         if not ok:
             raise RuntimeError("No fresh Isaac object poses.")
-        cube, = [t for t in msg.transforms if t.child_frame_id == "red_cube"
+        item, = [t for t in msg.transforms if t.child_frame_id == object_id
                  and t.header.frame_id == "world"]
-        xyz = cube.transform.translation
+        xyz = item.transform.translation
+        size = ISAAC_SIZES[object_id]
         # Match VLA_Learning/randomize_object.py with 1 mm of settling tolerance.
-        if not (.239 <= xyz.x <= .711 and -.451 <= xyz.y <= .166
-                and .299 <= math.hypot(xyz.x, xyz.y) <= .741
-                and abs(xyz.z-.025) < .002):
-            raise ValueError("Red cube outside randomized tabletop area.")
-        result = DetectObject.Response(success=True, object_id="red_cube")
-        result.pose.header = cube.header
+        randomized = (.239 <= xyz.x <= .711 and -.451 <= xyz.y <= .166
+                      and .299 <= math.hypot(xyz.x, xyz.y) <= .741)
+        # The original blue cube starts beside the bin, outside the sampling area.
+        original_blue = object_id == "blue_cube" and math.hypot(xyz.x-.31, xyz.y-.29) <= .001
+        if not ((randomized or original_blue) and abs(xyz.z-size[2]/2) < .002):
+            raise ValueError(f"{object_id} outside randomized tabletop area.")
+        result = DetectObject.Response(success=True, object_id=object_id)
+        result.pose.header = item.header
         pos = result.pose.pose.position
         pos.x, pos.y, pos.z = xyz.x, xyz.y, xyz.z
-        result.pose.pose.orientation = cube.transform.rotation
-        result.size.x = result.size.y = result.size.z = .05
+        result.pose.pose.orientation = item.transform.rotation
+        result.size.x, result.size.y, result.size.z = size
         return result
 
     def _on_request(self, req, res):
         self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
-        if text == "isaac_ground_truth red_cube":
+        if text.startswith("isaac_ground_truth "):
+            object_id = text.removeprefix("isaac_ground_truth ")
+            if object_id not in ISAAC_SIZES:
+                res.message = "Unknown Isaac object."
+                return res
             if not self.guard_session:
                 res.message = "Requires an active Isaac Sim wall guard."
                 return res
             try:
                 res.success, res.message = self._transfer(
-                    "red cube", "green bin", req.plan_only, use_graspgenx=False, ground_truth=True)
+                    object_id.replace("_", " "), "green bin", req.plan_only,
+                    use_graspgenx=False, ground_truth=object_id)
             except Exception as exc:
                 res.message = f"Isaac transfer failed: {exc}"
             return res
@@ -956,7 +977,7 @@ class PickPlaceNode(Node):
         return xyz * [1., -1., -1.] + [.5, 0., 1.5]
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
-                  destination=None, footprint=None):
+                  destination=None, footprint=None, random_drop=False):
         if (op in ("hold", "transfer") and learned is None and self.use_detection
                 and self.get_parameter("use_sim_time").value):
             # Read actual attachment and joint state even for a hypothetical preview.
@@ -965,6 +986,8 @@ class PickPlaceNode(Node):
         bin_drop = destination in BIN_TARGETS
         height = BIN_HEIGHT
         note = ""
+        if random_drop and not (bin_drop and self.use_detection):
+            return False, "Randomized VLA placement requires bin depth data."
         if bin_drop and self.use_detection:
             try:
                 points = self._bin_points()
@@ -974,7 +997,7 @@ class PickPlaceNode(Node):
                     for quarter_turn in (False, True):
                         dimensions = footprint[::-1] if quarter_turn else footprint
                         try:
-                            targets = free_bin_targets(points, destination, dimensions, obj_id)
+                            targets = free_bin_targets(points, destination, dimensions, obj_id, randomize=random_drop)
                         except ValueError:
                             if quarter_turn:
                                 raise
@@ -984,7 +1007,7 @@ class PickPlaceNode(Node):
                         q.x, q.y, q.z, q.w = 0., 0., math.sin(angle), math.cos(angle)
                         break
                 else:
-                    targets = free_bin_targets(points, destination, footprint, obj_id)
+                    targets = free_bin_targets(points, destination, footprint, obj_id, randomize=random_drop)
             except ValueError as exc:
                 return False, str(exc)
         else:
