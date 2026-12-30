@@ -1,5 +1,7 @@
 """Randomize all five tabletop objects."""
+import math
 import random
+from functools import partial
 
 import rclpy
 from std_srvs.srv import SetBool
@@ -13,16 +15,49 @@ OBJECTS = {
     "purple_block": ((.30, -.325, .023), (.0475, .0225)),
 }
 SERVICE = "/ground_truth/reset_objects"
-X_RANGE = (.30, .68)
-Y_RANGE = (-.32, .09)
+# Object centers in world metres. Leave room for the widest block and bin.
+X_RANGE = (.24, .71)
+Y_RANGE = (-.45, .165)
+BAND = .105
+REGIONS = {"interior": 30, "left": 3, "right": 3, "bottom": 3, "top": 3,
+           "bottom_left": 2, "bottom_right": 2, "top_left": 2, "top_right": 2}
 
-def layout(blocked):
-    """Choose all five destinations before moving anything."""
+
+def reset_service(region):
+    return SERVICE if region is None else f"{SERVICE}/{region}"
+
+
+def region_for(x, y):
+    # Conservative sampling filter around the base. MTC still checks each plan.
+    if not (.30 <= math.hypot(x, y) <= .74 and
+            X_RANGE[0] <= x <= X_RANGE[1] and Y_RANGE[0] <= y <= Y_RANGE[1]):
+        return None
+    horizontal = "left" if x < X_RANGE[0]+BAND else "right" if x > X_RANGE[1]-BAND else ""
+    vertical = "bottom" if y < Y_RANGE[0]+BAND else "top" if y > Y_RANGE[1]-BAND else ""
+    return "_".join(filter(None, (vertical, horizontal))) or "interior"
+
+
+def sample_axis(bounds, low, high, region):
+    a, b = bounds
+    if region is None:
+        return random.uniform(a, b)
+    if low in region:
+        return random.uniform(a, a+BAND)
+    if high in region:
+        return random.uniform(b-BAND, b)
+    return random.uniform(a+BAND, b-BAND)
+
+
+def layout(blocked, region=None):
     targets = {}
     for name, ((_, _, z), (hx, hy)) in OBJECTS.items():
+        requested = region if name == "red_cube" else None
         for _ in range(100):
-            x = random.uniform(*X_RANGE)
-            y = random.uniform(*Y_RANGE)
+            x = sample_axis(X_RANGE, "left", "right", requested)
+            y = sample_axis(Y_RANGE, "bottom", "top", requested)
+            actual = region_for(x, y)
+            if actual is None or (requested and actual != requested):
+                continue
             for other, (ox, oy, _) in targets.items():
                 dx, dy = OBJECTS[other][1]
                 gap = .05 if "red_cube" in (name, other) else .015
@@ -59,9 +94,9 @@ def start():
                           carb.Float3(x, y, z+.011), carb.Float4(0, 0, 0, 1), check, False)
         return bool(hits)
 
-    def place(request, response):
+    def place(request, response, *, region=None):
         # request.data is ignored: every call randomizes.
-        targets = layout(blocked)
+        targets = layout(blocked, region)
         if not targets:
             response.message = "No clear layout. Scene unchanged."
             return response
@@ -77,6 +112,8 @@ def start():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("object_reset")
     node.create_service(SetBool, SERVICE, place)
+    for region in REGIONS:
+        node.create_service(SetBool, reset_service(region), partial(place, region=region))
     return node
 
 def main():

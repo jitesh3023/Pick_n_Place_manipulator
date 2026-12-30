@@ -26,7 +26,7 @@ source /opt/ros/jazzy/setup.bash
 
 Each run randomizes the red cube, blue cube, yellow cylinder, orange ball and purple block together. The first planned episodes will target only the red cube. The other four objects provide visual distractions.
 
-The script samples object centers within X = 0.30–0.68 m and Y = −0.32–0.09 m. It reserves 50 mm around the red cube and 15 mm between other objects using their rectangular footprints. Isaac checks the full layout before moving any object. If no clear layout is found, the scene stays unchanged.
+The script samples object centers within X = 0.24–0.71 m and Y = −0.45–0.165 m, at a horizontal distance of 0.30–0.74 m from the world origin. MTC checks grasp feasibility during planning. It reserves 50 mm around the red cube and 15 mm between other objects using their rectangular footprints. Isaac checks the full layout before moving any object. If no clear layout is found, the scene stays unchanged.
 
 The printed coordinates are targets. Isaac clears velocities and releases the objects 10 mm above those targets. Use Step 1 to check settled poses. This step sends no arm commands and records no episodes.
 
@@ -59,20 +59,15 @@ The script exits after one attempt. A failed plan, execution or verification ret
 
 ## Step 4 — Record successful episodes
 
-Run [recorder.py](../../VLA_Learning/recorder.py) from the repository root with Isaac, motion and task running. Start with an idle arm and an open, empty gripper. Enter `1` for a first recording. Entering a number authorizes simulated motion for the entire batch.
+With Isaac Sim, motion and task running, start with the arm idle and the gripper open and empty. From the repository root, run the recorder once.
 
 ```bash
-source /opt/ros/jazzy/setup.bash
-source classical/install/setup.bash
-PYTHONPATH="/workspace/envs/recorder:$PYTHONPATH" /usr/bin/python3 VLA_Learning/recorder.py
+bash VLA_Learning/start_recorder.sh
 ```
 
-Each run creates a new local LeRobotDataset v3.0 directory under `/workspace/recordings/ur5e_red_cube_YYYYMMDD_HHMMSS`. Nothing is uploaded.
+At **How many successful episodes?**, enter `50` and press Enter to start simulated motion. The recorder randomizes all five objects before each attempt and saves verified red-cube transfers. It stops after 50 successes, three consecutive discarded attempts or a fatal error.
 
-1. Enter the number of **successful episodes** to save.
-2. The recorder calls `collect.run()` for each attempt. It randomizes all five objects and records the red-cube transfer, including the return home.
-3. The recorder trims the initial planning wait and saves only verified transfers with complete synchronized samples. It discards a failed placement, an incomplete recording or a plan explicitly rejected before motion, then tries a new layout.
-4. Collection stops at the requested count or after three consecutive discarded attempts. Timeouts, missing services, uncertain motion and gripper errors stop the run immediately. Check Isaac before starting again.
+Each run creates a new local dataset in `/workspace/recordings/ur5e_red_cube_YYYYMMDD_HHMMSS`.
 
 ### What gets saved
 

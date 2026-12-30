@@ -12,6 +12,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from sensor_msgs.msg import Image, JointState
 
 import collect
+from randomize_object import REGIONS
 
 FPS = 10
 MAX_FAILURES = 3
@@ -144,13 +145,18 @@ def demonstration(frames):
 def record_episodes(count, dataset):
     saved = failures = attempts = 0
     remaining = []
+    regions = []
     while saved < count:
         attempts += 1
-        print(f"Episode {saved + 1}/{count}, attempt {attempts}", flush=True)
+        if not regions:
+            regions = [name for name, quota in REGIONS.items() for _ in range(quota)]
+        # Keep failed regions in the pool, but allow a different draw on retry.
+        region = random.choice(regions)
+        print(f"Episode {saved + 1}/{count}, attempt {attempts}, region {region}", flush=True)
         frames = {}
         node = rclpy.create_node("recorder")
         try:
-            collect.run(node, record(node, frames))
+            collect.run(node, record(node, frames), region=region)
             samples = demonstration(frames)
         except collect.AttemptFailed as exc:
             failures += 1
@@ -169,6 +175,7 @@ def record_episodes(count, dataset):
         for sample in samples:
             dataset.add_frame(dict(sample, task=instruction))
         dataset.save_episode()
+        regions.remove(region)
         saved += 1
         failures = 0
         print(f"Saved {saved}/{count} ({len(samples)} frames).", flush=True)

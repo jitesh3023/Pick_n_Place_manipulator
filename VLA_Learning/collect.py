@@ -1,4 +1,4 @@
-"""Run one red-cube transfer in Isaac Sim. No recording yet."""
+"""Run one red-cube transfer in Isaac Sim. Optionally record the motion."""
 from contextlib import nullcontext
 import math
 import time
@@ -12,16 +12,16 @@ from std_srvs.srv import SetBool
 from tf2_msgs.msg import TFMessage
 from ur5e_robotiq_pick_place.srv import PickPlace
 
-from randomize_object import SERVICE as RANDOMIZE
+from randomize_object import region_for, reset_service
 
 
 class AttemptFailed(RuntimeError):
     """Only retry when no motion started or a completed transfer missed the bin."""
 
 
-def run(node, recording=None):
+def run(node, recording=None, region=None):
     pick = node.create_client(PickPlace, "/pick_place")
-    reset = node.create_client(SetBool, RANDOMIZE)
+    reset = node.create_client(SetBool, reset_service(region))
     scene = node.create_client(GetPlanningScene, "/get_planning_scene")
 
     # 1. Check readiness before changing the scene.
@@ -32,7 +32,9 @@ def run(node, recording=None):
     # 2. Randomize all five objects and wait for the cube to settle.
     print("Randomizing objects...", flush=True)
     call(node, reset, SetBool.Request(data=True))
-    settled_cube(node)
+    x, y, _ = settled_cube(node)
+    if region and region_for(x, y) != region:
+        raise AttemptFailed(f"Cube settled outside {region}. No motion requested.")
 
     # 3. Let MTC read the cube pose and execute one transfer.
     print("Moving the red cube into the green bin...", flush=True)
