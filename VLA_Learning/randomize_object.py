@@ -49,6 +49,11 @@ def sample_axis(bounds, low, high, region):
 
 
 def layout(blocked, region=None):
+    if region == "original":
+        if any(blocked(*xyz, *half) for xyz, half in OBJECTS.values()):
+            return None
+        return {name: xyz for name, (xyz, _) in OBJECTS.items()}
+
     targets = {}
     for name, ((_, _, z), (hx, hy)) in OBJECTS.items():
         requested = region if name == "red_cube" else None
@@ -95,13 +100,14 @@ def start():
         return bool(hits)
 
     def place(request, response, *, region=None):
-        # request.data is ignored: every call randomizes.
+        # The service name selects the layout.
         targets = layout(blocked, region)
         if not targets:
             response.message = "No clear layout. Scene unchanged."
             return response
+        lift = 0. if region == "original" else .01
         for name, (x, y, z) in targets.items():
-            bodies[name].set_world_poses([[x, y, z+.01]], [[1., 0., 0., 0.]])
+            bodies[name].set_world_poses([[x, y, z+lift]], [[1., 0., 0., 0.]])
             bodies[name].set_velocities([[0., 0., 0.]], [[0., 0., 0.]])
         response.success = True
         response.message = "\n".join(
@@ -112,7 +118,7 @@ def start():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = rclpy.create_node("object_reset")
     node.create_service(SetBool, SERVICE, place)
-    for region in REGIONS:
+    for region in ("original", *REGIONS):
         node.create_service(SetBool, reset_service(region), partial(place, region=region))
     return node
 

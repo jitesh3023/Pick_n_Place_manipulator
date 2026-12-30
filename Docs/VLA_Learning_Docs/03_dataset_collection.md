@@ -65,7 +65,7 @@ With Isaac Sim, motion and task running, start with the arm idle and the gripper
 bash VLA_Learning/start_recorder.sh
 ```
 
-At **How many successful episodes?**, enter `50` and press Enter to start simulated motion. The recorder randomizes all five objects before each attempt and saves verified red-cube transfers. It stops after 50 successes, three consecutive discarded attempts or a fatal error.
+At **How many successful episodes?**, enter `50` and press Enter to start simulated motion. The first episode restores all five objects to their original Isaac positions and counts as one interior red-cube transfer. The recorder retries that layout until it succeeds or the run stops. For the remaining 49 episodes it randomizes all five objects. It stops after 50 successes, three consecutive discarded attempts or a fatal error.
 
 Each run creates a new local dataset in `/workspace/recordings/ur5e_red_cube_YYYYMMDD_HHMMSS`.
 

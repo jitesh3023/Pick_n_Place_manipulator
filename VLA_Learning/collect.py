@@ -12,7 +12,7 @@ from std_srvs.srv import SetBool
 from tf2_msgs.msg import TFMessage
 from ur5e_robotiq_pick_place.srv import PickPlace
 
-from randomize_object import region_for, reset_service
+from randomize_object import OBJECTS, region_for, reset_service
 
 
 class AttemptFailed(RuntimeError):
@@ -29,11 +29,14 @@ def run(node, recording=None, region=None):
         raise SystemExit("Start the Isaac MTC task window first.")
     check_hand(node, scene)
 
-    # 2. Randomize all five objects and wait for the cube to settle.
-    print("Randomizing objects...", flush=True)
+    # 2. Set up the scene and wait for the cube to settle.
+    original = region == "original"
+    print("Restoring original scene..." if original else "Randomizing objects...", flush=True)
     call(node, reset, SetBool.Request(data=True))
     x, y, _ = settled_cube(node)
-    if region and region_for(x, y) != region:
+    if original and math.dist((x, y), OBJECTS["red_cube"][0][:2]) > .001:
+        raise AttemptFailed("Cube moved from its original position. No motion requested.")
+    if region and not original and region_for(x, y) != region:
         raise AttemptFailed(f"Cube settled outside {region}. No motion requested.")
 
     # 3. Let MTC read the cube pose and execute one transfer.

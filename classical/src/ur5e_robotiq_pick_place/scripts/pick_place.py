@@ -791,7 +791,10 @@ class PickPlaceNode(Node):
         cube, = [t for t in msg.transforms if t.child_frame_id == "red_cube"
                  and t.header.frame_id == "world"]
         xyz = cube.transform.translation
-        if not (.299 <= xyz.x <= .681 and -.321 <= xyz.y <= .091 and abs(xyz.z-.025) < .002):
+        # Match VLA_Learning/randomize_object.py with 1 mm of settling tolerance.
+        if not (.239 <= xyz.x <= .711 and -.451 <= xyz.y <= .166
+                and .299 <= math.hypot(xyz.x, xyz.y) <= .741
+                and abs(xyz.z-.025) < .002):
             raise ValueError("Red cube outside randomized tabletop area.")
         result = DetectObject.Response(success=True, object_id="red_cube")
         result.pose.header = cube.header

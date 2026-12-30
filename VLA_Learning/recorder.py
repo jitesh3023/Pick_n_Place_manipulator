@@ -150,8 +150,8 @@ def record_episodes(count, dataset):
         attempts += 1
         if not regions:
             regions = [name for name, quota in REGIONS.items() for _ in range(quota)]
-        # Keep failed regions in the pool, but allow a different draw on retry.
-        region = random.choice(regions)
+        # Retry the original scene until saved. It uses one interior slot.
+        region = "original" if saved == 0 else random.choice(regions)
         print(f"Episode {saved + 1}/{count}, attempt {attempts}, region {region}", flush=True)
         frames = {}
         node = rclpy.create_node("recorder")
@@ -175,7 +175,7 @@ def record_episodes(count, dataset):
         for sample in samples:
             dataset.add_frame(dict(sample, task=instruction))
         dataset.save_episode()
-        regions.remove(region)
+        regions.remove("interior" if region == "original" else region)
         saved += 1
         failures = 0
         print(f"Saved {saved}/{count} ({len(samples)} frames).", flush=True)
