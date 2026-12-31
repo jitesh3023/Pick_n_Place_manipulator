@@ -78,6 +78,10 @@ for vertical, dy in (("top", SLOT_Y), ("bottom", -SLOT_Y)):
                 BIN_TARGETS[name] = (BIN_X + dx, BIN_Y + dy)
 
 
+class NoBinSpace(ValueError):
+    """No unoccupied, visible floor patch fits the requested footprint."""
+
+
 def free_bin_targets(points, target, footprint, obj_id, *, randomize=False):
     """Find a visible patch of the bin floor in world coordinates."""
     sx, sy = footprint
@@ -120,7 +124,7 @@ def free_bin_targets(points, target, footprint, obj_id, *, randomize=False):
             slot = math.hypot(abs(dx) - SLOT_X, abs(dy) - SLOT_Y)
             options.append((slot, -distance, dx, dy))
     if not options:
-        raise ValueError(f"No visible free floor space for this object in {target}. Check the bin and camera.")
+        raise NoBinSpace(f"No visible free floor space for this object in {target}. Check the bin and camera.")
     # Keep distinct regions so a failed connection doesn't just move 5 mm.
     # Shuffle the full feasible grid before reducing it to planning alternatives.
     if randomize:
@@ -339,13 +343,29 @@ class DepthStream:
 
 def active_guard(path=Path("/tmp/ur5e-isaac-wall-guard")):
     """Local Isaac session identity, valid only while physics steps advance."""
+    # Isaac replaces the heartbeat file atomically. A reader descheduled after
+    # open() can still hold the old inode. Reopen once only for a superseded
+    # active heartbeat, never for a stop, a different PID or an invalid record.
     try:
-        state, pid, stamp = path.read_text().split()
-        if state == "active" and int(pid) > 0 and 0 <= time.monotonic() - float(stamp) < 2.:
-            os.kill(int(pid), 0)
-            return int(pid)
-    except (ValueError, OSError, OverflowError):
-        pass
+        first_pid = None
+        for attempt in range(2):
+            with path.open() as stream:
+                state, raw_pid, stamp = stream.read().split()
+                pid = int(raw_pid)
+                age = time.monotonic() - float(stamp)
+                if state != "active" or pid <= 0 or (first_pid is not None and pid != first_pid):
+                    print(f"Isaac guard state={state} pid={pid} first_pid={first_pid}", flush=True)
+                    return None
+                if 0 <= age < 2.:
+                    os.kill(pid, 0)
+                    return pid
+                if attempt == 0 and age >= 2. and not os.path.samestat(os.fstat(stream.fileno()), path.stat()):
+                    first_pid = pid
+                    continue
+                print(f"Isaac guard invalid heartbeat age={age:.3f}s pid={pid}", flush=True)
+                return None
+    except (ValueError, OSError, OverflowError) as exc:
+        print(f"Isaac guard check failed: {exc!r}", flush=True)
     return None
 
 
@@ -567,7 +587,8 @@ class PickPlaceNode(Node):
             self.get_logger().info("Empty filtered frame. Verified raw table depth and scene geometry.")
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
-    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=None):
+    def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=None,
+                  clearing=False):
         obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
         obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
         retrieval = obj.endswith(" from the green bin")
@@ -681,7 +702,8 @@ class PickPlaceNode(Node):
         if candidates or not adaptive:
             ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
                                      destination=target, footprint=(size.x, size.y),
-                                     random_drop=ground_truth is not None and ground_truth != "red_cube")
+                                     random_drop=clearing or (ground_truth is not None and ground_truth != "red_cube"),
+                                     clearing=clearing)
             # Recover only when nothing has moved.
             if ok or not adaptive or NO_PLAN not in msg:
                 return ok, f"{label}: {msg}"
@@ -829,8 +851,9 @@ class PickPlaceNode(Node):
     def _on_request(self, req, res):
         self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
-        if text.startswith("isaac_ground_truth "):
-            object_id = text.removeprefix("isaac_ground_truth ")
+        clearing = text.startswith("isaac_clear_table ")
+        if clearing or text.startswith("isaac_ground_truth "):
+            object_id = text.partition(" ")[2]
             if object_id not in ISAAC_SIZES:
                 res.message = "Unknown Isaac object."
                 return res
@@ -840,7 +863,7 @@ class PickPlaceNode(Node):
             try:
                 res.success, res.message = self._transfer(
                     object_id.replace("_", " "), "green bin", req.plan_only,
-                    use_graspgenx=False, ground_truth=object_id)
+                    use_graspgenx=False, ground_truth=object_id, clearing=clearing)
             except Exception as exc:
                 res.message = f"Isaac transfer failed: {exc}"
             return res
@@ -983,7 +1006,7 @@ class PickPlaceNode(Node):
         return xyz * [1., -1., -1.] + [.5, 0., 1.5]
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
-                  destination=None, footprint=None, random_drop=False):
+                  destination=None, footprint=None, random_drop=False, clearing=False):
         if (op in ("hold", "transfer") and learned is None and self.use_detection
                 and self.get_parameter("use_sim_time").value):
             # Read actual attachment and joint state even for a hypothetical preview.
@@ -1015,6 +1038,10 @@ class PickPlaceNode(Node):
                 else:
                     targets = free_bin_targets(points, destination, footprint, obj_id, randomize=random_drop)
             except ValueError as exc:
+                # A random layout can leave no usable patch for the next object.
+                # No motion has started for this pick. Discard the partial clear.
+                if clearing and isinstance(exc, NoBinSpace):
+                    return False, f"{exc} No movement requested."
                 return False, str(exc)
         else:
             targets = [None]
@@ -1035,7 +1062,8 @@ class PickPlaceNode(Node):
             # Only a planning failure returns None. Never retry execution,
             # even if the controller timed out or returned an error.
             result = self._plan_task(obj_id, obj_height, pose, plan_only, op, learned,
-                                     bin_drop, height, remaining)
+                                     bin_drop, height, remaining,
+                                     purple_recording=random_drop and obj_id == "purple_block")
             if result is not None:
                 ok, message = result
                 return ok, note + message
@@ -1043,7 +1071,7 @@ class PickPlaceNode(Node):
                        "No movement requested. Check /tmp/pick-task.log for rejected paths.")
 
     def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,
-                   bin_height, remaining, *, resume=False):
+                   bin_height, remaining, *, resume=False, purple_recording=False):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -1053,8 +1081,11 @@ class PickPlaceNode(Node):
         task.loadRobotModel(self.mtc_node)
 
         pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
-        pipeline.max_velocity_scaling_factor = self.velocity_scaling
-        pipeline.max_acceleration_scaling_factor = self.acceleration_scaling
+        # Reduce forearm travel between depth updates for the block's constrained
+        # wrist orientations. Keep the Cartesian grasp and finger speeds unchanged.
+        limit = .12 if purple_recording else 1.
+        pipeline.max_velocity_scaling_factor = min(self.velocity_scaling, limit)
+        pipeline.max_acceleration_scaling_factor = min(self.acceleration_scaling, limit)
         joint_planner = core.JointInterpolationPlanner()
         joint_planner.max_velocity_scaling_factor = self.velocity_scaling
         joint_planner.max_acceleration_scaling_factor = self.acceleration_scaling
@@ -1328,7 +1359,7 @@ class PickPlaceNode(Node):
             if not ok:
                 return False, note
         else:
-            ok, msg = self._execute(trajectory)
+            ok, msg = self._execute(trajectory, recover_block=purple_recording)
         if staged and ok:
             return True, note + "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
@@ -1410,7 +1441,52 @@ class PickPlaceNode(Node):
         ok, msg = self._execute(suffix)
         return ok, note if ok else "After pre-grasp pause: " + msg
 
-    def _execute(self, solution_msg, monitor=None):
+    def _recover_block(self):
+        """After a confirmed cancellation, plan one new home motion with fresh depth."""
+        names = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+                 "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
+        self._learned_hand(False)
+        reader = rclpy.create_node("block_recovery_feedback")
+        try:
+            feedback = deque(maxlen=1)
+            reader.create_subscription(JointState, "/joint_states", lambda msg: feedback.append(msg),
+                                       qos_profile_sensor_data)
+            deadline = time.monotonic() + 5.
+            baseline = None
+            while time.monotonic() < deadline:
+                rclpy.spin_once(reader, timeout_sec=.2)
+                if not self.guard_session or active_guard() != self.guard_session:
+                    raise RuntimeError("Lost Isaac guard during block recovery.")
+                if not feedback:
+                    continue
+                msg = feedback.pop()
+                stamp = Time.from_msg(msg.header.stamp).nanoseconds
+                positions = dict(zip(msg.name, msg.position))
+                if not abs(positions.get(KNUCKLE, math.inf)) < .02:
+                    raise RuntimeError("Gripper is not open after cancellation.")
+                if baseline is None:
+                    baseline, start = positions, stamp
+                if any(not abs(positions.get(k, math.nan) - baseline.get(k, math.nan)) < .003
+                       for k in names):
+                    raise RuntimeError("Arm moved after cancellation. Check Isaac.")
+                if stamp - start >= 250_000_000:
+                    break
+            else:
+                raise RuntimeError("No fresh stationary feedback after cancellation.")
+        finally:
+            reader.destroy_node()
+        held, current = self._learned_hand(False)
+        self._refresh_grasp_map(held, current)
+        self._learned_hand(False)
+        # A failed home plan must never be classified as a retryable pick failure.
+        ok, reason = self._run_task("home", 0., None, False, op="home")
+        if not ok:
+            self.get_logger().error(f"Block recovery stopped: {reason}")
+            return False, "Block recovery failed. Check Isaac before continuing."
+        self._learned_hand(False)
+        return False, "Purple block plan invalidated. Returned home with empty gripper."
+
+    def _execute(self, solution_msg, monitor=None, *, recover_block=False):
         # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact
         # multiple of its 0.1 s sample time (e.g. the gripper's 7.5 s close). The joint trajectory
         # controller rejects any trajectory whose times are not strictly increasing, so drop those.
@@ -1450,17 +1526,29 @@ class PickPlaceNode(Node):
         self.execute_client.send_goal_async(goal).add_done_callback(on_goal)
         deadline = time.monotonic() + 600.
         while not done.wait(.1):
-            if ((session and active_guard() != session) or time.monotonic() >= deadline
-                    or (monitor and not monitor.ready())):
-                outcome["abort"] = True
-                if "handle" in outcome:
-                    outcome["handle"].cancel_goal_async()
-                return False, "Execution timeout or wall guard lost. Check Isaac before retrying."
+            observed = active_guard() if session else None
+            if session and observed != session:
+                reason = f"Isaac wall guard unavailable or changed (expected PID {session}, observed {observed})"
+            elif time.monotonic() >= deadline:
+                reason = "MoveIt execution timed out after 600 seconds"
+            elif monitor and not monitor.ready():
+                reason = "Execution monitor no longer ready"
+            else:
+                continue
+            self.get_logger().error(reason)
+            outcome["abort"] = True
+            if "handle" in outcome:
+                outcome["handle"].cancel_goal_async()
+            return False, f"{reason}. Check Isaac before retrying."
         if session and active_guard() != session:
             return False, "Wall guard lost during execution. Check Isaac before retrying."
         code = outcome.get("code")
         if code is None:
             return False, "move_group rejected the solution"
+        if (recover_block and session and not outcome.get("abort")
+                and code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE):
+            self.get_logger().warning("Block path invalidated. Checking for an empty-hand return home.")
+            return self._recover_block()
         if code != MoveItErrorCodes.SUCCESS:
             return False, f"execution failed with MoveIt error code {code}"
         return True, "picked and placed"

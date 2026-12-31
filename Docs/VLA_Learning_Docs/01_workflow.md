@@ -3,8 +3,8 @@
 ## Implementation steps
 
 1. **[Control the robot](02_control_the_robot.md).** Set up teleoperation in Isaac Sim, check motion limits and practice one pick and place.
-2. **[Record and replay a demonstration](03_dataset_collection.md).** Use Isaac ground truth and classical MTC to generate a red-cube demonstration. Save the instruction, both camera views, joint positions and commands in LeRobot format. Replay one episode to check the timing.
-3. **Fine-tune SmolVLA with LoRA.** Start with 50 successful demonstrations and test on unseen cube positions.
+2. **[Collect demonstrations](03_dataset_collection.md).** Record single-object transfers and full table clears in separate LeRobot datasets. Each demonstration includes the instruction, two camera views, joint positions and commands.
+3. **Fine-tune SmolVLA with LoRA.** Use the five single-object datasets and the table-clearing dataset. Evaluate both tasks on unseen layouts.
 4. **Test the robot.** Run the policy in Isaac Sim with safety checks. Compare its results with the classical and VLM pipelines on the same tasks.
 
 ## Inference workflow

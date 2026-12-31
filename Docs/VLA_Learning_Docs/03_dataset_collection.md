@@ -73,6 +73,24 @@ For targets other than the red cube, the planner shuffles all valid 5 mm grid po
 
 Each new run creates a local dataset in `/workspace/recordings/ur5e_<target>_YYYYMMDD_HHMMSS`.
 
+For purple-block recordings, the planner slows the arm between grasp and placement stages. If MoveIt invalidates a path with code `-3`, the planner checks for a stationary arm, an open and empty gripper and an active Isaac wall guard. It refreshes the depth map and plans one collision-checked return home. A successful recovery discards the interrupted demonstration and counts toward the three-attempt failure limit. Failed checks or recovery stop the batch.
+
+After a successful transfer, the recorder waits up to one second for delayed messages at the end of the recording. It still rejects gaps in the synchronized samples.
+
+### Empty the table
+
+Run this command from the repository root with the updated task planner running.
+
+```bash
+bash VLA_Learning/start_recorder.sh empty_table
+```
+
+Enter the number of complete table clears to save. One episode contains five transfers under one instruction, such as “Clear the table.” The first episode uses the original layout. Later episodes randomize all five objects, using the first object in the shuffled order for the starting-region schedule.
+
+Each attempt shuffles all five objects and moves them one at a time, once each. Before each placement, including the red cube, the planner randomly samples the visible, unoccupied bin floor on a 5 mm grid. It checks the object footprint, wall clearance and motion feasibility. If no valid space remains, the recorder discards the partial clear and retries with a new order. The cameras, joint states and commands are recorded continuously, including returns home and pauses between picks. The scene resets only between attempts.
+
+After each release the recorder checks the gripper and all objects placed so far. It saves an episode only when all five are settled inside the bin and the recording passes synchronization checks. A failed attempt contributes no partial episode. Ten whole-table instructions are shuffled in cycles. These runs use `/workspace/recordings/ur5e_empty_table_YYYYMMDD_HHMMSS` and support the same `--resume` command below.
+
 ### Resume an interrupted batch
 
 Once the previous recorder has exited, use its dataset directory. Keep Isaac playing with the arm idle and the gripper open and empty.
@@ -99,7 +117,7 @@ Samples use a 10 Hz simulation-time grid. Each stream contributes its nearest me
 | `action` | `/isaac_joint_commands` | Seven absolute position targets in radians |
 | `task` | One instruction per episode | For example, “Lift the red cube and drop it in the bin.” |
 
-The recorder shuffles 50 paraphrases in `INSTRUCTIONS` and uses each once before reshuffling. A single run of 50 successful episodes covers all 50. Discarded attempts consume no instruction. Every frame in an episode shares the same wording. The text labels the demonstration after verification. MTC uses the selected target throughout the batch.
+For a single object, the recorder shuffles 50 paraphrases in `INSTRUCTIONS` and uses each once before reshuffling. A single run of 50 successful episodes covers all 50. Discarded attempts consume no instruction. Every frame in an episode shares the same wording. The text labels the demonstration after verification. MTC uses the selected target throughout the batch.
 
 Both vectors use shoulder pan, shoulder lift, elbow, wrists 1–3 and left gripper knuckle, in that order. Ground-truth poses are used only for the expert and verification.
 

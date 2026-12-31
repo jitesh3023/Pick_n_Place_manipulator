@@ -1,4 +1,4 @@
-"""Record verified single-object transfers in a new or existing local LeRobot dataset."""
+"""Record verified single-object transfers or full table clears in a new or existing local LeRobot dataset."""
 import argparse
 import json
 from contextlib import contextmanager
@@ -17,6 +17,19 @@ from sensor_msgs.msg import Image, JointState
 import collect
 from randomize_object import OBJECTS, REGIONS
 
+TARGETS = (*OBJECTS, "empty_table")
+CLEAR_INSTRUCTIONS = (
+    "Empty the table.",
+    "Clear the table.",
+    "Put everything on the table into the green bin.",
+    "Move all five objects into the green bin.",
+    "Pick up every object and put it in the bin.",
+    "Clear the tabletop into the green container.",
+    "Place all the objects in the bin.",
+    "Please clear everything off the table.",
+    "Put all five items in the green container.",
+    "Transfer everything from the table to the bin.",
+)
 FPS = 10
 MAX_FAILURES = 3
 INSTRUCTIONS = (
@@ -126,9 +139,13 @@ def create_dataset(root):
 @contextmanager
 def record(node, frames):
     # ROS spins during the MTC call. Keep one synchronized sample per 100 ms.
+    cutoff = None
+
     def receive(key, msg):
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         index = round(stamp * FPS)
+        if cutoff is not None and index > cutoff:
+            return
         if abs(stamp - index / FPS) > .018:
             return
         frame = frames.setdefault(index, {})
@@ -157,6 +174,13 @@ def record(node, frames):
                 raise SystemExit("Missing synchronized camera or joint data. No motion requested.")
             rclpy.spin_once(node, timeout_sec=.2)
         yield
+        # A service reply can overtake queued camera callbacks. Keep a fixed
+        # final sample index so newer joint messages cannot extend the recording.
+        cutoff = max(frames)
+        deadline = time.monotonic() + 1.
+        while (time.monotonic() < deadline
+               and any(len(frames.get(i, {})) < 4 for i in (cutoff - 1, cutoff))):
+            rclpy.spin_once(node, timeout_sec=.05)
     finally:
         for sub in subscriptions:
             node.destroy_subscription(sub)
@@ -181,6 +205,8 @@ def demonstration(frames):
 
 
 def instructions_for(target):
+    if target == "empty_table":
+        return CLEAR_INSTRUCTIONS
     if target == "red_cube":
         return INSTRUCTIONS
     color, shape = target.split("_")
@@ -241,13 +267,13 @@ def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=Non
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", nargs="?", choices=OBJECTS)
+    parser.add_argument("target", nargs="?", choices=TARGETS)
     parser.add_argument("--resume", type=Path, metavar="DATASET", help="Append to a local recording")
     args = parser.parse_args()
     saved, remaining = 0, []
     if args.resume:
         root = args.resume.resolve()
-        target = next((name for name in OBJECTS if root.name.startswith(f"ur5e_{name}_")), None)
+        target = next((name for name in TARGETS if root.name.startswith(f"ur5e_{name}_")), None)
         if not target or (args.target and args.target != target):
             parser.error("Dataset folder must match the recorded object.")
         saved, remaining = resume_state(root, target)
@@ -257,7 +283,10 @@ def main():
         prompt = "Desired total successful episodes (including saved episodes)? "
     else:
         target = args.target or "red_cube"
-        print(f"Recording {target} transfers into the green bin.")
+        if target == "empty_table":
+            print("Recording all five transfers as one episode per table clear.")
+        else:
+            print(f"Recording {target} transfers into the green bin.")
         prompt = "How many successful episodes? "
     answer = input(prompt).strip()
     if not answer.isdecimal() or int(answer) < 1:

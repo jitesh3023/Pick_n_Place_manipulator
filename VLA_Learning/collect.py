@@ -1,6 +1,7 @@
-"""Run one red-cube transfer in Isaac Sim. Optionally record the motion."""
+"""Run a single transfer or clear the table in Isaac Sim. Optionally record the motion."""
 from contextlib import nullcontext
 import math
+import random
 import time
 
 import rclpy
@@ -16,12 +17,51 @@ from randomize_object import OBJECTS, region_for, reset_service
 
 
 class AttemptFailed(RuntimeError):
-    """Only retry when no motion started or a completed transfer missed the bin."""
+    """A discarded attempt with no uncertain motion or attachment."""
+
+
+def check_clearance(node, placed):
+    """Verify every placed object together while continuing to service recording callbacks."""
+    anchor = None
+    deadline = time.monotonic() + 15
+    latest = []
+
+    def receive(frame):
+        latest[:] = [frame]
+
+    sub = node.create_subscription(TFMessage, "/ground_truth/objects", receive, qos_profile_sensor_data)
+    try:
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=.1)
+            if not latest:
+                continue
+            poses = {t.child_frame_id: t for t in latest.pop().transforms
+                     if t.header.frame_id == "world" and t.child_frame_id in placed}
+            if len(poses) != len(placed):
+                continue
+            positions = {}
+            for name, t in poses.items():
+                p = t.transform.translation
+                positions[name] = (p.x, p.y, p.z)
+            stamp = poses[placed[-1]].header.stamp
+            now = stamp.sec + stamp.nanosec * 1e-9
+            if anchor is None or any(math.dist(anchor[k], v) > .001 for k, v in positions.items()):
+                anchor, start = positions, now
+            elif now - start >= .25:
+                for name, xyz in positions.items():
+                    verify_in_bin(name, xyz, poses[name].transform.rotation)
+                return
+        raise SystemExit("No settled group of objects in fresh ground truth. Check Isaac.")
+    finally:
+        node.destroy_subscription(sub)
 
 
 def run(node, recording=None, region=None, target="red_cube"):
     pick = node.create_client(PickPlace, "/pick_place")
-    reset = node.create_client(SetBool, reset_service(region, target))
+    clearing = target == "empty_table"
+    order = random.sample(list(OBJECTS), len(OBJECTS)) if clearing else [target]
+    first = order[0]
+    reset = node.create_client(SetBool, reset_service(region, first))
     scene = node.create_client(GetPlanningScene, "/get_planning_scene")
 
     # 1. Check readiness before changing the scene.
@@ -36,11 +76,22 @@ def run(node, recording=None, region=None, target="red_cube"):
     else:
         print("Restoring original scene..." if original else "Randomizing objects...", flush=True)
         call(node, reset, SetBool.Request(data=True))
-    x, y, _ = settled_object(node, target)
-    if original and math.dist((x, y), OBJECTS[target][0][:2]) > .001:
+    (x, y, _), _ = settled_object(node, first)
+    if original and math.dist((x, y), OBJECTS[first][0][:2]) > .001:
         raise AttemptFailed("Target moved from its original position. No motion requested.")
     if region and not original and region_for(x, y) != region:
         raise AttemptFailed(f"Target settled outside {region}. No motion requested.")
+
+    if clearing:
+        with recording if recording is not None else nullcontext():
+            for step, name in enumerate(order, 1):
+                print(f"Clearing table {step}/{len(order)}: {name}", flush=True)
+                request = PickPlace.Request(instruction=f"isaac_clear_table {name}", plan_only=False)
+                call(node, pick, request, timeout=750)
+                check_hand(node, scene)
+                check_clearance(node, order[:step])
+        print("Success: all five objects settled in the green bin.")
+        return
 
     # 3. Let MTC read the object pose and execute one transfer.
     print(f"Moving the {target} into the green bin...", flush=True)
@@ -50,14 +101,18 @@ def run(node, recording=None, region=None, target="red_cube"):
 
     # 4. Verify the measured resting position separately from the planned release.
     check_hand(node, scene)
-    x, y, z = settled_object(node, target)
+    verify_in_bin(target, *settled_object(node, target))
+    print(f"Success: {target} verified in the green bin.")
+
+
+def verify_in_bin(target, xyz, rotation):
+    x, y, z = xyz
     (_, _, half_height), (hx, hy) = OBJECTS[target]
     if target == "purple_block":
-        hx = hy = math.hypot(hx, hy)  # conservative for arbitrary landing yaw
+        hx, hy = block_extents(rotation, hx, hy)
     if not (.39+hx <= x <= .71-hx and .26+hy <= y <= .48-hy
             and abs(z - (.010 + half_height)) <= .003):
         raise AttemptFailed(f"Failed: {target} did not settle inside the green bin.")
-    print(f"Success: {target} verified in the green bin.")
 
 
 def call(node, client, request, timeout=10):
@@ -70,6 +125,10 @@ def call(node, client, request, timeout=10):
         raise SystemExit(f"{client.srv_name} timed out. Check Isaac before retrying.")
     reply = future.result()
     if hasattr(reply, "success") and not reply.success:
+        if (isinstance(request, PickPlace.Request)
+                and request.instruction in ("isaac_ground_truth purple_block", "isaac_clear_table purple_block")
+                and reply.message.endswith("Purple block plan invalidated. Returned home with empty gripper.")):
+            raise AttemptFailed(reply.message)
         if isinstance(request, PickPlace.Request) and "No movement requested." in reply.message:
             raise AttemptFailed(reply.message)
         raise SystemExit(reply.message)
@@ -106,6 +165,19 @@ def original_scene(node):
     return True
 
 
+def block_extents(rotation, hx, hy):
+    """Project the three half-axes of the 95 x 45 x 45 mm block onto world X/Y."""
+    q = (rotation.x, rotation.y, rotation.z, rotation.w)
+    norm = math.hypot(*q)
+    if not .99 <= norm <= 1.01:
+        raise SystemExit("Invalid purple block orientation in ground truth.")
+    x, y, z, w = (v / norm for v in q)
+    return (
+        hx * abs(1 - 2*(y*y + z*z)) + hy * (abs(2*(x*y - w*z)) + abs(2*(x*z + w*y))),
+        hx * abs(2*(x*y + w*z)) + hy * (abs(1 - 2*(x*x + z*z)) + abs(2*(y*z - w*x))),
+    )
+
+
 def settled_object(node, target):
     """Require less than 1 mm of movement over 0.25 simulated seconds."""
     anchor = None
@@ -125,7 +197,7 @@ def settled_object(node, target):
                 anchor, start = xyz, stamp
             elif stamp - start >= 0.25:
                 print(f"{target} ({p.x:.3f}, {p.y:.3f}, {p.z:.3f}) m")
-                return xyz
+                return xyz, t.transform.rotation
     raise SystemExit(f"No settled {target} in fresh ground truth.")
 
 
