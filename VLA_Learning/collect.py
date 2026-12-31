@@ -86,7 +86,7 @@ def run(node, recording=None, region=None, target="red_cube"):
         with recording if recording is not None else nullcontext():
             for step, name in enumerate(order, 1):
                 print(f"Clearing table {step}/{len(order)}: {name}", flush=True)
-                request = PickPlace.Request(instruction=f"isaac_clear_table {name}", plan_only=False)
+                request = PickPlace.Request(instruction=f"isaac_clear_table {name} {step}", plan_only=False)
                 call(node, pick, request, timeout=750)
                 check_hand(node, scene)
                 check_clearance(node, order[:step])
@@ -126,7 +126,8 @@ def call(node, client, request, timeout=10):
     reply = future.result()
     if hasattr(reply, "success") and not reply.success:
         if (isinstance(request, PickPlace.Request)
-                and request.instruction in ("isaac_ground_truth purple_block", "isaac_clear_table purple_block")
+                and request.instruction.split()[:2] in (["isaac_ground_truth", "purple_block"],
+                                                      ["isaac_clear_table", "purple_block"])
                 and reply.message.endswith("Purple block plan invalidated. Returned home with empty gripper.")):
             raise AttemptFailed(reply.message)
         if isinstance(request, PickPlace.Request) and "No movement requested." in reply.message:

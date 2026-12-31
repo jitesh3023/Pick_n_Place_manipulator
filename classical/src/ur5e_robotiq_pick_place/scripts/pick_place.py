@@ -588,7 +588,7 @@ class PickPlaceNode(Node):
         self.get_logger().info("Pick: refreshed OctoMap and verified fresh depth")
 
     def _transfer(self, obj, target, plan_only, *, use_graspgenx, expected=None, ground_truth=None,
-                  clearing=False):
+                  clear_step=None):
         obj, target = obj.removesuffix(" please"), target.removesuffix(" please")
         obj = re.sub(r" from (?:the )?green bin$", " from the green bin", obj)
         retrieval = obj.endswith(" from the green bin")
@@ -702,8 +702,8 @@ class PickPlaceNode(Node):
         if candidates or not adaptive:
             ok, msg = self._run_task(result.object_id, size.z, place, plan_only, learned=(candidates, boxes, held, clearance_goal, retrieval, pregrasp),
                                      destination=target, footprint=(size.x, size.y),
-                                     random_drop=clearing or (ground_truth is not None and ground_truth != "red_cube"),
-                                     clearing=clearing)
+                                     random_drop=clear_step is not None or (ground_truth is not None and ground_truth != "red_cube"),
+                                     clear_step=clear_step)
             # Recover only when nothing has moved.
             if ok or not adaptive or NO_PLAN not in msg:
                 return ok, f"{label}: {msg}"
@@ -853,7 +853,17 @@ class PickPlaceNode(Node):
         text = req.instruction.strip().lower()
         clearing = text.startswith("isaac_clear_table ")
         if clearing or text.startswith("isaac_ground_truth "):
-            object_id = text.partition(" ")[2]
+            fields = text.split()
+            clear_step = None
+            if clearing:
+                if len(fields) != 3 or fields[2] not in {str(i) for i in range(1, len(ISAAC_SIZES)+1)}:
+                    res.message = "Expected isaac_clear_table <object> <step>. Restart the recorder."
+                    return res
+                clear_step = int(fields[2])
+            elif len(fields) != 2:
+                res.message = "Expected isaac_ground_truth <object>."
+                return res
+            object_id = fields[1]
             if object_id not in ISAAC_SIZES:
                 res.message = "Unknown Isaac object."
                 return res
@@ -863,7 +873,7 @@ class PickPlaceNode(Node):
             try:
                 res.success, res.message = self._transfer(
                     object_id.replace("_", " "), "green bin", req.plan_only,
-                    use_graspgenx=False, ground_truth=object_id, clearing=clearing)
+                    use_graspgenx=False, ground_truth=object_id, clear_step=clear_step)
             except Exception as exc:
                 res.message = f"Isaac transfer failed: {exc}"
             return res
@@ -1006,7 +1016,7 @@ class PickPlaceNode(Node):
         return xyz * [1., -1., -1.] + [.5, 0., 1.5]
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
-                  destination=None, footprint=None, random_drop=False, clearing=False):
+                  destination=None, footprint=None, random_drop=False, clear_step=None):
         if (op in ("hold", "transfer") and learned is None and self.use_detection
                 and self.get_parameter("use_sim_time").value):
             # Read actual attachment and joint state even for a hypothetical preview.
@@ -1040,7 +1050,7 @@ class PickPlaceNode(Node):
             except ValueError as exc:
                 # A random layout can leave no usable patch for the next object.
                 # No motion has started for this pick. Discard the partial clear.
-                if clearing and isinstance(exc, NoBinSpace):
+                if clear_step is not None and isinstance(exc, NoBinSpace):
                     return False, f"{exc} No movement requested."
                 return False, str(exc)
         else:
@@ -1063,7 +1073,8 @@ class PickPlaceNode(Node):
             # even if the controller timed out or returned an error.
             result = self._plan_task(obj_id, obj_height, pose, plan_only, op, learned,
                                      bin_drop, height, remaining,
-                                     purple_recording=random_drop and obj_id == "purple_block")
+                                     purple_recording=random_drop and obj_id == "purple_block",
+                                     clear_step=clear_step)
             if result is not None:
                 ok, message = result
                 return ok, note + message
@@ -1071,7 +1082,7 @@ class PickPlaceNode(Node):
                        "No movement requested. Check /tmp/pick-task.log for rejected paths.")
 
     def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,
-                   bin_height, remaining, *, resume=False, purple_recording=False):
+                   bin_height, remaining, *, resume=False, purple_recording=False, clear_step=None):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -1222,7 +1233,8 @@ class PickPlaceNode(Node):
                 place_gen.setMonitoredStage(attach)
             task.add(open_hand)
 
-            if learned and not resume:
+            # Subsequent picks connect directly from the previous release retreat.
+            if learned and not resume and clear_step in (None, 1):
                 if clearance_goal is not None:
                     raise_arm = stages.MoveTo("clear tabletop", joint_planner)
                     raise_arm.group = self.arm
@@ -1303,7 +1315,11 @@ class PickPlaceNode(Node):
                 drop = stages.ModifyPlanningScene("drop into protected bin")
                 drop.removeObject(obj_id)
                 place.add(drop)
-            place.add(move_relative("retreat", 1.0, self.lift))
+            # Lift clear of the bin before the next depth scan and transit.
+            retreat = self.lift
+            if clear_step is not None and clear_step < len(ISAAC_SIZES):
+                retreat = (min(self.lift[1], max(.14, self.lift[0])), self.lift[1])
+            place.add(move_relative("retreat", 1.0, retreat))
             task.add(place)
 
         # At Isaac startup the fingers sit beside the bin. Use the same
@@ -1319,7 +1335,7 @@ class PickPlaceNode(Node):
                 lift.setGoal(clearance)
                 task.add(lift)
 
-        if op in ("home", "transfer"):
+        if op == "home" or (op == "transfer" and clear_step in (None, len(ISAAC_SIZES))):
             home = stages.MoveTo("return home", pipeline)
             home.group = self.arm
             home.setGoal("home")
