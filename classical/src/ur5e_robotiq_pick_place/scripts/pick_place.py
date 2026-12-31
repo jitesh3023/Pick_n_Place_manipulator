@@ -1468,7 +1468,8 @@ class PickPlaceNode(Node):
             reader.create_subscription(JointState, "/joint_states", lambda msg: feedback.append(msg),
                                        qos_profile_sensor_data)
             deadline = time.monotonic() + 5.
-            baseline = None
+            previous_stamp = None
+            low = high = None
             while time.monotonic() < deadline:
                 rclpy.spin_once(reader, timeout_sec=.2)
                 if not self.guard_session or active_guard() != self.guard_session:
@@ -1480,11 +1481,24 @@ class PickPlaceNode(Node):
                 positions = dict(zip(msg.name, msg.position))
                 if not abs(positions.get(KNUCKLE, math.inf)) < .02:
                     raise RuntimeError("Gripper is not open after cancellation.")
-                if baseline is None:
-                    baseline, start = positions, stamp
-                if any(not abs(positions.get(k, math.nan) - baseline.get(k, math.nan)) < .003
-                       for k in names):
-                    raise RuntimeError("Arm moved after cancellation. Check Isaac.")
+                sample = np.array([positions.get(k, math.nan) for k in names])
+                if not np.isfinite(sample).all():
+                    raise RuntimeError("Missing or invalid arm feedback after cancellation.")
+                if previous_stamp is not None and stamp < previous_stamp:
+                    raise RuntimeError("Isaac clock went backwards during recovery.")
+                if stamp == previous_stamp:
+                    continue
+                # Braking can outlast the cancellation result. Require a full
+                # stationary window after the last movement or feedback gap.
+                if previous_stamp is None or stamp - previous_stamp > 100_000_000:
+                    low = high = sample
+                    start = stamp
+                else:
+                    low, high = np.minimum(low, sample), np.maximum(high, sample)
+                    if np.any(high - low >= .003):
+                        low = high = sample
+                        start = stamp
+                previous_stamp = stamp
                 if stamp - start >= 250_000_000:
                     break
             else:
