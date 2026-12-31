@@ -141,6 +141,18 @@ def free_bin_targets(points, target, footprint, obj_id, *, randomize=False):
     return targets
 
 
+def bin_view_retreat(release):
+    """Translate the open hand towards the tabletop after clearing the rim."""
+    dx, dy = .50 - release.x, .10 - release.y
+    distance = math.hypot(dx, dy)
+    direction = Vector3Stamped()
+    direction.header.frame_id = "world"
+    direction.vector.x = dx / distance
+    direction.vector.y = dy / distance
+    # Allow 1 cm Cartesian tolerance while staying well clear of the bin.
+    return direction, (distance - .01, distance)
+
+
 def free_bin_target(points, target, footprint, obj_id):
     return free_bin_targets(points, target, footprint, obj_id)[0]
 
@@ -1146,12 +1158,12 @@ class PickPlaceNode(Node):
             v.vector.z = z
             return v
 
-        def move_relative(name, z, dist, solver=cartesian):
+        def move_relative(name, z, dist, solver=cartesian, *, direction=None):
             stage = stages.MoveRelative(name, solver)
             stage.group = self.arm
             stage.ik_frame = hand_frame
             stage.min_distance, stage.max_distance = dist
-            stage.setDirection(world_dir(z))
+            stage.setDirection(world_dir(z) if direction is None else direction)
             return stage
 
         def gripper(name, goal):
@@ -1338,9 +1350,13 @@ class PickPlaceNode(Node):
                 place.add(drop)
             # Lift clear of the bin before the next depth scan and transit.
             retreat = self.lift
-            if clear_step is not None and clear_step < len(ISAAC_SIZES):
+            intermediate = clear_step is not None and clear_step < len(ISAAC_SIZES)
+            if intermediate:
                 retreat = (min(self.lift[1], max(.14, self.lift[0])), self.lift[1])
             place.add(move_relative("retreat", 1.0, retreat))
+            if intermediate:
+                direction, limits = bin_view_retreat(place_pose.pose.position)
+                place.add(move_relative("clear overhead bin view", 0., limits, direction=direction))
             task.add(place)
 
         # At Isaac startup the fingers sit beside the bin. Use the same
