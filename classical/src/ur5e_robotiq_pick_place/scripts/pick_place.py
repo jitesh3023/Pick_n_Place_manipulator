@@ -848,6 +848,27 @@ class PickPlaceNode(Node):
         result.size.x, result.size.y, result.size.z = size
         return result
 
+    def _isaac_transfer(self, object_id, clear_step, plan_only):
+        # The first depth scan precedes the planned home stage. An interrupted
+        # retreat can leave the open hand obscuring the bin even after a reset.
+        for attempt in range(2):
+            try:
+                return self._transfer(
+                    object_id.replace("_", " "), "green bin", plan_only,
+                    use_graspgenx=False, ground_truth=object_id, clear_step=clear_step)
+            except NoBinSpace as exc:
+                if plan_only or clear_step != 1 or attempt:
+                    return False, str(exc)
+                if not self.guard_session or active_guard() != self.guard_session:
+                    return False, "Isaac guard unavailable before bin rescan."
+                self._learned_hand(False)
+                self.get_logger().info("First bin scan blocked. Moving home before one fresh scan.")
+                ok, reason = self._run_task("home", 0., None, False, op="home")
+                if not ok:
+                    self.get_logger().error(reason)
+                    return False, "Cannot clear the bin view. Check Isaac before retrying."
+                # Rebuild the map, object pose and plan from the new arm state.
+
     def _on_request(self, req, res):
         self.guard_session = active_guard() if self.get_parameter("use_sim_time").value else None
         text = req.instruction.strip().lower()
@@ -871,9 +892,7 @@ class PickPlaceNode(Node):
                 res.message = "Requires an active Isaac Sim wall guard."
                 return res
             try:
-                res.success, res.message = self._transfer(
-                    object_id.replace("_", " "), "green bin", req.plan_only,
-                    use_graspgenx=False, ground_truth=object_id, clear_step=clear_step)
+                res.success, res.message = self._isaac_transfer(object_id, clear_step, req.plan_only)
             except Exception as exc:
                 res.message = f"Isaac transfer failed: {exc}"
             return res
@@ -1050,6 +1069,8 @@ class PickPlaceNode(Node):
             except ValueError as exc:
                 # A random layout can leave no usable patch for the next object.
                 # No motion has started for this pick. Discard the partial clear.
+                if clear_step == 1 and isinstance(exc, NoBinSpace):
+                    raise
                 if clear_step is not None and isinstance(exc, NoBinSpace):
                     return False, f"{exc} No movement requested."
                 return False, str(exc)
