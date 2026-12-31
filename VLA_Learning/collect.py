@@ -23,6 +23,7 @@ class AttemptFailed(RuntimeError):
 def check_clearance(node, placed):
     """Verify every placed object together while continuing to service recording callbacks."""
     anchor = None
+    last_stamp = None
     deadline = time.monotonic() + 15
     latest = []
 
@@ -39,19 +40,32 @@ def check_clearance(node, placed):
                      if t.header.frame_id == "world" and t.child_frame_id in placed}
             if len(poses) != len(placed):
                 continue
+            stamps = {t.header.stamp.sec * 10**9 + t.header.stamp.nanosec for t in poses.values()}
+            if len(stamps) != 1:
+                continue
+            now = stamps.pop()
+            if last_stamp is not None and now <= last_stamp:
+                continue
             positions = {}
             for name, t in poses.items():
                 p = t.transform.translation
                 positions[name] = (p.x, p.y, p.z)
-            stamp = poses[placed[-1]].header.stamp
-            now = stamp.sec + stamp.nanosec * 1e-9
+                if not all(map(math.isfinite, positions[name])):
+                    raise SystemExit(f"Invalid ground truth for {name}. Check Isaac.")
+            # A rolling object may never settle on the floor. Confirm the fall
+            # in two advancing frames after execution and the empty-hand check.
+            if last_stamp is not None:
+                for name, xyz in positions.items():
+                    if xyz[2] < -.05 and previous[name][2] < -.05:
+                        raise AttemptFailed(f"{name} fell below the table (z={xyz[2]:.3f} m).")
+            last_stamp, previous = now, positions
             if anchor is None or any(math.dist(anchor[k], v) > .001 for k, v in positions.items()):
                 anchor, start = positions, now
-            elif now - start >= .25:
+            elif now - start >= 250_000_000:
                 for name, xyz in positions.items():
                     verify_in_bin(name, xyz, poses[name].transform.rotation)
                 return
-        raise SystemExit("No settled group of objects in fresh ground truth. Check Isaac.")
+        raise SystemExit(f"Could not verify settled poses for {', '.join(placed)}. Check Isaac.")
     finally:
         node.destroy_subscription(sub)
 
