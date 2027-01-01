@@ -133,17 +133,27 @@ def call(node, client, request, timeout=10):
     """Wait for a ROS service response or stop the episode."""
     if not client.wait_for_service(timeout_sec=5):
         raise SystemExit(f"{client.srv_name} unavailable")
-    future = client.call_async(request)
-    rclpy.spin_until_future_complete(node, future, timeout_sec=timeout)
-    if not future.done():
-        raise SystemExit(f"{client.srv_name} timed out. Check Isaac before retrying.")
+    scene_read = isinstance(request, GetPlanningScene.Request)
+    attempts = 4 if scene_read else 1
+    for attempt in range(1, attempts + 1):
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=15 if scene_read else timeout)
+        if future.done():
+            break
+        if scene_read:
+            client.remove_pending_request(future)
+        if attempt == attempts or not rclpy.ok():
+            raise SystemExit(f"{client.srv_name} timed out. Check Isaac before retrying.")
+        print(f"{client.srv_name} timed out. Retrying read ({attempt + 1}/{attempts}).", flush=True)
     reply = future.result()
     if hasattr(reply, "success") and not reply.success:
-        if (isinstance(request, PickPlace.Request)
-                and request.instruction.split()[:2] in (["isaac_ground_truth", "purple_block"],
-                                                      ["isaac_clear_table", "purple_block"])
-                and reply.message.endswith("Purple block plan invalidated. Returned home with empty gripper.")):
-            raise AttemptFailed(reply.message)
+        if isinstance(request, PickPlace.Request):
+            fields = request.instruction.split()
+            clearing = fields[:1] == ["isaac_clear_table"]
+            block = fields[:2] == ["isaac_ground_truth", "purple_block"]
+            if (clearing or block) and reply.message.endswith(
+                    "Transfer plan invalidated. Returned home with empty gripper."):
+                raise AttemptFailed(reply.message)
         if isinstance(request, PickPlace.Request) and "No movement requested." in reply.message:
             raise AttemptFailed(reply.message)
         raise SystemExit(reply.message)

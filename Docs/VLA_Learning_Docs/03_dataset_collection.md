@@ -73,7 +73,9 @@ For targets other than the red cube, the planner shuffles all valid 5 mm grid po
 
 Each new run creates a local dataset in `/workspace/recordings/ur5e_<target>_YYYYMMDD_HHMMSS`.
 
-For purple-block recordings, the planner slows the arm between grasp and placement stages. If MoveIt invalidates a path with code `-3`, the planner checks for a stationary arm, an open and empty gripper and an active Isaac wall guard. It refreshes the depth map and plans one collision-checked return home. A successful recovery discards the interrupted demonstration and counts toward the three-attempt failure limit. Failed checks or recovery stop the batch.
+During Isaac collection, a slow `/get_planning_scene` read gets up to four attempts of 15 seconds each. These retries never resend motion or reset commands. If all four reads time out, recording stops and saved episodes remain available for resume.
+
+For individual purple-block recordings and all five table-clearing transfers, the planner caps OMPL velocity and acceleration scaling at 0.12. Cartesian grasp and finger speeds stay unchanged. If MoveIt invalidates a path with code `-3`, the planner checks for a stationary arm, an open and empty gripper and an active Isaac wall guard. It refreshes the depth map and plans one collision-checked return home. A successful recovery discards the interrupted demonstration and counts toward the configured consecutive failure limit. Failed checks or recovery stop the batch.
 
 After a successful transfer, the recorder waits up to one second for delayed messages at the end of the recording. It still rejects gaps in the synchronized samples.
 
@@ -90,6 +92,12 @@ Enter the number of complete table clears to save. One episode contains five tra
 Each attempt shuffles all five objects and moves them one at a time, once each. Before each placement, including the red cube, the planner randomly samples the visible, unoccupied bin floor on a 5 mm grid. It checks the object footprint, wall clearance and motion feasibility. If the first scan finds no usable floor space, the planner checks the open, empty gripper and Isaac guard, plans a collision-checked move home and scans again once. A second blocked scan stops the run. If no valid space remains on a later pick, the recorder discards the partial clear and retries with a new order. The arm prepares from home for the first pick. After each of the first four releases it lifts vertically, then moves horizontally toward world X = 0.50 m, Y = 0.10 m at the raised height to clear the overhead view. MoveIt collision-checks both movements. The next transfer uses a fresh depth scan from this pose. It returns home after the fifth release. The cameras, joint states and commands are recorded continuously, including the pauses for verification and planning. A guarded recovery can still return home and discard a failed attempt. The scene resets only between attempts.
 
 After each release the recorder checks the gripper and all objects placed so far. It saves an episode only when all five are settled inside the bin and the recording passes synchronization checks. A failed attempt contributes no partial episode. Ten whole-table instructions are shuffled in cycles. These runs use `/workspace/recordings/ur5e_empty_table_YYYYMMDD_HHMMSS` and support the same `--resume` command below.
+
+After a discarded partial clear, the planner checks whether the hand is still at the raised bin observation pose. If so, it plans the next first pick directly from there using the usual collision checks.
+
+### Retry limit
+
+The recorder stops after three consecutive discarded attempts by default. Add `--max-failures 10` to a new or resumed run to allow up to ten consecutive discards. Saving an episode resets the counter. Lost feedback, guard failures and uncertain execution still stop collection immediately. Exiting the recorder leaves the pod running.
 
 ### Resume an interrupted batch
 

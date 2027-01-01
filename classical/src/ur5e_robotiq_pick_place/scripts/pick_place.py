@@ -141,9 +141,12 @@ def free_bin_targets(points, target, footprint, obj_id, *, randomize=False):
     return targets
 
 
+BIN_VIEW_XY = (.50, .10)
+
+
 def bin_view_retreat(release):
     """Translate the open hand towards the tabletop after clearing the rim."""
-    dx, dy = .50 - release.x, .10 - release.y
+    dx, dy = BIN_VIEW_XY[0] - release.x, BIN_VIEW_XY[1] - release.y
     distance = math.hypot(dx, dy)
     direction = Vector3Stamped()
     direction.header.frame_id = "world"
@@ -439,14 +442,34 @@ class PickPlaceNode(Node):
         future = client.call_async(request)
         future.add_done_callback(lambda _: done.set())
         if not done.wait(timeout):
+            if client is self.scene_client:
+                client.remove_pending_request(future)
             return None, f"{client.srv_name} timed out"
         return future.result(), ""
+
+    def _read_scene(self, request):
+        """Only repeat read-only scene queries within the same Isaac session."""
+        session = self.guard_session
+        if not session:
+            return self._call(self.scene_client, request, 5.)
+        client = self.scene_client
+        for attempt in range(1, 5):
+            if active_guard() != session:
+                return None, "Isaac guard lost before planning scene read."
+            result, error = self._call(client, request, 15.)
+            if active_guard() != session:
+                return None, "Isaac guard lost during planning scene read."
+            if error != f"{client.srv_name} timed out":
+                return result, error
+            self.get_logger().warning(
+                f"{error} after 15s (attempt {attempt}/4, components={request.components.components})")
+        return None, f"{client.srv_name} timed out after 4 attempts. Check Isaac."
 
     def _scene_objects(self):
         req = GetPlanningScene.Request()
         req.components.components = (PlanningSceneComponents.WORLD_OBJECT_NAMES
                                      | PlanningSceneComponents.WORLD_OBJECT_GEOMETRY)
-        res, err = self._call(self.scene_client, req, 5.0)
+        res, err = self._read_scene(req)
         if res is None:
             return None, err
         return {o.id: o for o in res.scene.world.collision_objects}, ""
@@ -532,7 +555,7 @@ class PickPlaceNode(Node):
         req = GetPlanningScene.Request()
         req.components.components = (PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS |
                                      PlanningSceneComponents.ROBOT_STATE)
-        snapshot, err = self._call(self.scene_client, req, 5.)
+        snapshot, err = self._read_scene(req)
         if not snapshot:
             raise RuntimeError(err)
         state = snapshot.scene.robot_state
@@ -586,7 +609,7 @@ class PickPlaceNode(Node):
             raise RuntimeError("No fresh filtered depth after OctoMap reset. Check Isaac playback.")
         req = GetPlanningScene.Request()
         req.components.components = PlanningSceneComponents.OCTOMAP
-        snapshot, err = self._call(self.scene_client, req, 5.)
+        snapshot, err = self._read_scene(req)
         if snapshot is None or not snapshot.scene.world.octomap.octomap.data:
             raise RuntimeError(err or "MoveIt OctoMap still empty after depth update.")
         if not (cloud.width and cloud.height and cloud.data):
@@ -1005,7 +1028,7 @@ class PickPlaceNode(Node):
         op, _, query = command.partition(" ")
         req = GetPlanningScene.Request()
         req.components.components = PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS
-        scene, err = self._call(self.scene_client, req, 5.0)
+        scene, err = self._read_scene(req)
         if not scene:
             return False, err
         attached = scene.scene.robot_state.attached_collision_objects
@@ -1045,6 +1068,17 @@ class PickPlaceNode(Node):
             raise ValueError("No fresh overhead depth cloud to check the bin.")
         xyz = read_points_numpy(cloud, field_names=["x", "y", "z"]).reshape(-1, 3)
         return xyz * [1., -1., -1.] + [.5, 0., 1.5]
+
+    def _at_bin_view(self):
+        """Recognize the raised retreat pose left by a discarded partial clear."""
+        req = GetPositionFK.Request(fk_link_names=[self.hand_frame])
+        req.header.frame_id = "world"
+        req.robot_state.is_diff = True
+        fk, _ = self._call(self.fk_client, req, 4.)
+        if not fk or fk.error_code.val != MoveItErrorCodes.SUCCESS or not fk.pose_stamped:
+            return False
+        point = fk.pose_stamped[0].pose.position
+        return .28 <= point.z <= .36 and math.dist((point.x, point.y), BIN_VIEW_XY) <= .025
 
     def _run_task(self, obj_id, obj_height, place_pose, plan_only, op="transfer", learned=None,
                   destination=None, footprint=None, random_drop=False, clear_step=None):
@@ -1089,6 +1123,11 @@ class PickPlaceNode(Node):
         else:
             targets = [None]
 
+        # A failed clear can leave the arm at the same raised observation pose
+        # used between picks. Connect from there with normal collision checks.
+        from_view = clear_step == 1 and learned is not None and learned[3] is None and self._at_bin_view()
+        if from_view:
+            self.get_logger().info("Planning first pick directly from the raised bin view.")
         deadline = time.monotonic() + self.planning_timeout
         for target in targets:
             remaining = deadline - time.monotonic()
@@ -1106,8 +1145,8 @@ class PickPlaceNode(Node):
             # even if the controller timed out or returned an error.
             result = self._plan_task(obj_id, obj_height, pose, plan_only, op, learned,
                                      bin_drop, height, remaining,
-                                     purple_recording=random_drop and obj_id == "purple_block",
-                                     clear_step=clear_step)
+                                     recording_transfer=clear_step is not None or (random_drop and obj_id == "purple_block"),
+                                     clear_step=clear_step, from_view=from_view)
             if result is not None:
                 ok, message = result
                 return ok, note + message
@@ -1115,7 +1154,7 @@ class PickPlaceNode(Node):
                        "No movement requested. Check /tmp/pick-task.log for rejected paths.")
 
     def _plan_task(self, obj_id, obj_height, place_pose, plan_only, op, learned, bin_drop,
-                   bin_height, remaining, *, resume=False, purple_recording=False, clear_step=None):
+                   bin_height, remaining, *, resume=False, recording_transfer=False, clear_step=None, from_view=False):
         # Same structure as the MTC C++ pick-and-place tutorial, built from basic stages
         # so every motion uses our velocity scaling.
         INTERFACE = core.Stage.PropertyInitializerSource.INTERFACE
@@ -1125,9 +1164,9 @@ class PickPlaceNode(Node):
         task.loadRobotModel(self.mtc_node)
 
         pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
-        # Reduce forearm travel between depth updates for the block's constrained
-        # wrist orientations. Keep the Cartesian grasp and finger speeds unchanged.
-        limit = .12 if purple_recording else 1.
+        # Reduce forearm travel between depth updates during table clears
+        # and individual purple block transfers. Keep the Cartesian grasp and finger speeds unchanged.
+        limit = .12 if recording_transfer else 1.
         pipeline.max_velocity_scaling_factor = min(self.velocity_scaling, limit)
         pipeline.max_acceleration_scaling_factor = min(self.acceleration_scaling, limit)
         joint_planner = core.JointInterpolationPlanner()
@@ -1267,7 +1306,7 @@ class PickPlaceNode(Node):
             task.add(open_hand)
 
             # Subsequent picks connect directly from the previous release retreat.
-            if learned and not resume and clear_step in (None, 1):
+            if learned and not resume and clear_step in (None, 1) and not from_view:
                 if clearance_goal is not None:
                     raise_arm = stages.MoveTo("clear tabletop", joint_planner)
                     raise_arm.group = self.arm
@@ -1412,7 +1451,7 @@ class PickPlaceNode(Node):
             if not ok:
                 return False, note
         else:
-            ok, msg = self._execute(trajectory, recover_block=purple_recording)
+            ok, msg = self._execute(trajectory, recover_transfer=recording_transfer)
         if staged and ok:
             return True, note + "GraspGenX trajectory completed. Physical placement unverified."
         return (True, f"{op} trajectory completed") if ok and op != "transfer" else (ok, msg)
@@ -1494,12 +1533,12 @@ class PickPlaceNode(Node):
         ok, msg = self._execute(suffix)
         return ok, note if ok else "After pre-grasp pause: " + msg
 
-    def _recover_block(self):
+    def _recover_transfer(self):
         """After a confirmed cancellation, plan one new home motion with fresh depth."""
         names = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
                  "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
         self._learned_hand(False)
-        reader = rclpy.create_node("block_recovery_feedback")
+        reader = rclpy.create_node("transfer_recovery_feedback")
         try:
             feedback = deque(maxlen=1)
             reader.create_subscription(JointState, "/joint_states", lambda msg: feedback.append(msg),
@@ -1510,14 +1549,14 @@ class PickPlaceNode(Node):
             while time.monotonic() < deadline:
                 rclpy.spin_once(reader, timeout_sec=.2)
                 if not self.guard_session or active_guard() != self.guard_session:
-                    raise RuntimeError("Lost Isaac guard during block recovery.")
+                    raise RuntimeError("Lost Isaac guard during transfer recovery.")
                 if not feedback:
                     continue
                 msg = feedback.pop()
                 stamp = Time.from_msg(msg.header.stamp).nanoseconds
                 positions = dict(zip(msg.name, msg.position))
                 if not abs(positions.get(KNUCKLE, math.inf)) < .02:
-                    raise RuntimeError("Gripper is not open after cancellation.")
+                    raise RuntimeError("Gripper is not open after cancellation. Reset Isaac before resuming.")
                 sample = np.array([positions.get(k, math.nan) for k in names])
                 if not np.isfinite(sample).all():
                     raise RuntimeError("Missing or invalid arm feedback after cancellation.")
@@ -1548,12 +1587,12 @@ class PickPlaceNode(Node):
         # A failed home plan must never be classified as a retryable pick failure.
         ok, reason = self._run_task("home", 0., None, False, op="home")
         if not ok:
-            self.get_logger().error(f"Block recovery stopped: {reason}")
-            return False, "Block recovery failed. Check Isaac before continuing."
+            self.get_logger().error(f"Transfer recovery stopped: {reason}")
+            return False, "Transfer recovery failed. Check Isaac before continuing."
         self._learned_hand(False)
-        return False, "Purple block plan invalidated. Returned home with empty gripper."
+        return False, "Transfer plan invalidated. Returned home with empty gripper."
 
-    def _execute(self, solution_msg, monitor=None, *, recover_block=False):
+    def _execute(self, solution_msg, monitor=None, *, recover_transfer=False):
         # MoveIt's time parametrization can repeat the last waypoint when a motion lasts an exact
         # multiple of its 0.1 s sample time (e.g. the gripper's 7.5 s close). The joint trajectory
         # controller rejects any trajectory whose times are not strictly increasing, so drop those.
@@ -1612,10 +1651,10 @@ class PickPlaceNode(Node):
         code = outcome.get("code")
         if code is None:
             return False, "move_group rejected the solution"
-        if (recover_block and session and not outcome.get("abort")
+        if (recover_transfer and session and not outcome.get("abort")
                 and code == MoveItErrorCodes.MOTION_PLAN_INVALIDATED_BY_ENVIRONMENT_CHANGE):
-            self.get_logger().warning("Block path invalidated. Checking for an empty-hand return home.")
-            return self._recover_block()
+            self.get_logger().warning("Transfer path invalidated. Checking for an empty-hand return home.")
+            return self._recover_transfer()
         if code != MoveItErrorCodes.SUCCESS:
             return False, f"execution failed with MoveIt error code {code}"
         return True, "picked and placed"

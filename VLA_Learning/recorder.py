@@ -218,7 +218,7 @@ def instructions_for(target):
     return phrases
 
 
-def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=None):
+def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=None, max_failures=MAX_FAILURES):
     failures = attempts = 0
     remaining = list(remaining or [])
     regions = []
@@ -242,8 +242,8 @@ def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=Non
             samples = demonstration(frames)
         except collect.AttemptFailed as exc:
             failures += 1
-            print(f"Discarded: {exc}")
-            if failures >= MAX_FAILURES:
+            print(f"Discarded ({failures}/{max_failures} consecutive): {exc}", flush=True)
+            if failures >= max_failures:
                 raise SystemExit(f"Stopped after {failures} consecutive failures. Saved {saved}/{count}.")
             continue
         finally:
@@ -269,7 +269,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", choices=TARGETS)
     parser.add_argument("--resume", type=Path, metavar="DATASET", help="Append to a local recording")
+    parser.add_argument("--max-failures", type=int, default=MAX_FAILURES,
+                        help="Stop after this many consecutive retryable discards (default: 3)")
     args = parser.parse_args()
+    if args.max_failures < 1:
+        parser.error("--max-failures must be positive")
     saved, remaining = 0, []
     if args.resume:
         root = args.resume.resolve()
@@ -309,7 +313,8 @@ def main():
         try:
             if dataset.meta.total_episodes != saved:
                 raise SystemExit("Episode count changed. Check for another recorder.")
-            record_episodes(count, dataset, target, saved=saved, remaining=remaining)
+            record_episodes(count, dataset, target, saved=saved, remaining=remaining,
+                            max_failures=args.max_failures)
         finally:
             dataset.finalize()
     finally:

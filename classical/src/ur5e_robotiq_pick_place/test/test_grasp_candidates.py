@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from geometry_msgs.msg import Pose, Vector3
 
@@ -60,6 +60,35 @@ class BinTests(unittest.TestCase):
             self.assertEqual(list(obstacle.primitives[0].dimensions), [.34, .24, .095])
 
 
+class SceneReadTests(unittest.TestCase):
+    def setUp(self):
+        self.node = Mock(guard_session=42)
+        self.node.scene_client.srv_name = "/get_planning_scene"
+        self.timeout = (None, "/get_planning_scene timed out")
+
+    @patch("pick_place.active_guard", return_value=42)
+    def test_retry_only_read(self, guard):
+        request, snapshot = Mock(), Mock()
+        self.node._call.side_effect = [self.timeout, (snapshot, "")]
+        self.assertEqual(PickPlaceNode._read_scene(self.node, request), (snapshot, ""))
+        self.assertEqual(self.node._call.call_count, 2)
+        self.node._call.assert_called_with(self.node.scene_client, request, 15.)
+
+    @patch("pick_place.active_guard", return_value=42)
+    def test_bounded_timeout(self, guard):
+        self.node._call.return_value = self.timeout
+        result, error = PickPlaceNode._read_scene(self.node, Mock())
+        self.assertIsNone(result)
+        self.assertIn("4 attempts", error)
+        self.assertEqual(self.node._call.call_count, 4)
+
+    @patch("pick_place.active_guard", side_effect=[42, 43])
+    def test_reject_snapshot_from_changed_session(self, guard):
+        self.node._call.return_value = (Mock(), "")
+        self.assertIsNone(PickPlaceNode._read_scene(self.node, Mock())[0])
+        self.node._call.assert_called_once()
+
+
 class RefreshTests(unittest.TestCase):
     def test_skip_held_closed_and_non_sim(self):
         node = Mock()
@@ -88,7 +117,8 @@ class RefreshTests(unittest.TestCase):
         node = Mock()
         snapshot = Mock()
         snapshot.scene.world.octomap.octomap.data = []
-        node._call.side_effect = [(Mock(), ""), (snapshot, "")]
+        node._call.return_value = (Mock(), "")
+        node._read_scene.return_value = (snapshot, "")
         with self.assertRaisesRegex(RuntimeError, "OctoMap still empty"):
             PickPlaceNode._refresh_grasp_map(node, [], {"robotiq_85_left_knuckle_joint": 0.})
 
