@@ -1164,14 +1164,23 @@ class PickPlaceNode(Node):
         task.loadRobotModel(self.mtc_node)
 
         pipeline = core.PipelinePlanner(self.mtc_node, "ompl", "RRTConnectkConfigDefault")
-        # Reduce forearm travel between depth updates during table clears
-        # and individual purple block transfers. Keep the Cartesian grasp and finger speeds unchanged.
-        limit = .12 if recording_transfer else 1.
-        pipeline.max_velocity_scaling_factor = min(self.velocity_scaling, limit)
-        pipeline.max_acceleration_scaling_factor = min(self.acceleration_scaling, limit)
+        if clear_step is not None:
+            pipeline.max_velocity_scaling_factor = .30
+            pipeline.max_acceleration_scaling_factor = .25
+        else:
+            # Preserve the slower cap for standalone purple-block recordings.
+            limit = .12 if recording_transfer else 1.
+            pipeline.max_velocity_scaling_factor = min(self.velocity_scaling, limit)
+            pipeline.max_acceleration_scaling_factor = min(self.acceleration_scaling, limit)
         joint_planner = core.JointInterpolationPlanner()
         joint_planner.max_velocity_scaling_factor = self.velocity_scaling
         joint_planner.max_acceleration_scaling_factor = self.acceleration_scaling
+        # Only table clears use faster fingers. Arm lifts still use joint_planner.
+        gripper_planner = joint_planner
+        if clear_step is not None:
+            gripper_planner = core.JointInterpolationPlanner()
+            gripper_planner.max_velocity_scaling_factor = .80
+            gripper_planner.max_acceleration_scaling_factor = .60
         cartesian = core.CartesianPath()
         cartesian.max_velocity_scaling_factor = self.velocity_scaling
         cartesian.max_acceleration_scaling_factor = self.acceleration_scaling
@@ -1206,7 +1215,7 @@ class PickPlaceNode(Node):
             return stage
 
         def gripper(name, goal):
-            stage = stages.MoveTo(name, joint_planner)
+            stage = stages.MoveTo(name, gripper_planner)
             stage.group = "gripper"
             stage.setGoal(goal)
             return stage
@@ -1215,7 +1224,7 @@ class PickPlaceNode(Node):
             # The gripper is planned here too: on real/sim hardware it is never exactly at its
             # named pose (e.g. 0.001 rad), and Connect requires every joint it does *not* plan
             # to match within 1e-4 between the two sides.
-            stage = stages.Connect(name, [(self.arm, pipeline), ("gripper", joint_planner)])
+            stage = stages.Connect(name, [(self.arm, pipeline), ("gripper", gripper_planner)])
             # (default merge_mode WAYPOINTS; setting SEQUENTIAL from Python breaks init in MTC 0.1.8)
             return stage
 

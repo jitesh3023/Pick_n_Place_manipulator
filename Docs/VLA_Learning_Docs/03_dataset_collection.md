@@ -75,7 +75,7 @@ Each new run creates a local dataset in `/workspace/recordings/ur5e_<target>_YYY
 
 During Isaac collection, a slow `/get_planning_scene` read gets up to four attempts of 15 seconds each. These retries never resend motion or reset commands. If all four reads time out, recording stops and saved episodes remain available for resume.
 
-For individual purple-block recordings and all five table-clearing transfers, the planner caps OMPL velocity and acceleration scaling at 0.12. Cartesian grasp and finger speeds stay unchanged. If MoveIt invalidates a path with code `-3`, the planner checks for a stationary arm, an open and empty gripper and an active Isaac wall guard. It refreshes the depth map and plans one collision-checked return home. A successful recovery discards the interrupted demonstration and counts toward the configured consecutive failure limit. Failed checks or recovery stop the batch.
+For table clearing, OMPL uses 30% velocity and 25% acceleration scaling for the arm. The gripper uses 80% velocity and 60% acceleration scaling. Cartesian approach and retreat settings stay unchanged. Individual purple-block recordings retain the 0.12 OMPL cap and standard gripper settings. If MoveIt invalidates a path with code `-3`, the planner checks for a stationary arm, an open and empty gripper and an active Isaac wall guard. It refreshes the depth map and plans one collision-checked return home. A successful recovery discards the interrupted demonstration and counts toward the configured consecutive failure limit. Failed checks or recovery stop the batch.
 
 After a successful transfer, the recorder waits up to one second for delayed messages at the end of the recording. It still rejects gaps in the synchronized samples.
 
@@ -97,7 +97,18 @@ After a discarded partial clear, the planner checks whether the hand is still at
 
 ### Retry limit
 
-The recorder stops after three consecutive discarded attempts by default. Add `--max-failures 10` to a new or resumed run to allow up to ten consecutive discards. Saving an episode resets the counter. Lost feedback, guard failures and uncertain execution still stop collection immediately. Exiting the recorder leaves the pod running.
+The recorder stops after three consecutive discarded attempts by default. Add `--max-failures 10` to a new or resumed run to allow up to ten consecutive discards. Saving an episode resets the counter. By default, lost feedback, guard failures and uncertain execution stop collection immediately. Exiting the recorder leaves the pod running.
+
+### Automatic reset during table clearing
+
+Run the recorder in a separate terminal with the default Isaac scene and the managed `sim` tmux windows running. Use `--auto-reset` on a new or resumed `empty_table` run. For example, replace the path below with your dataset and enter the desired total including saved episodes.
+
+```bash
+bash VLA_Learning/start_recorder.sh --resume /workspace/recordings/ur5e_empty_table_20261231_175041 --max-failures 10 --auto-reset
+```
+
+This allows the recorder to discard the current scene and restart Isaac and its managed ROS windows without prompting. It handles a closed or occupied gripper (including at startup), failed transfer recovery and reported wall guard interruptions. After startup it waits for the clock, controllers and planning services, then rechecks the gripper and retries the whole unsaved episode. Each discard counts toward the failure limit. A failed restart stops recording. A third reset request without an intervening save also stops recording. Ctrl+C, missing joint feedback, unrecognized failures and dataset errors do not trigger resets.
+
 
 ### Resume an interrupted batch
 

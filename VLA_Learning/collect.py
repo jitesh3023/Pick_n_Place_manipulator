@@ -16,6 +16,10 @@ from ur5e_robotiq_pick_place.srv import PickPlace
 from randomize_object import OBJECTS, region_for, reset_service
 
 
+class ResetRequired(SystemExit):
+    """A stopped Isaac attempt that needs a fresh simulation before retrying."""
+
+
 class AttemptFailed(RuntimeError):
     """A discarded attempt with no uncertain motion or attachment."""
 
@@ -150,6 +154,15 @@ def call(node, client, request, timeout=10):
         if isinstance(request, PickPlace.Request):
             fields = request.instruction.split()
             clearing = fields[:1] == ["isaac_clear_table"]
+            if clearing and any(reason in reply.message for reason in (
+                    "GraspGenX needs an open, empty gripper.",
+                    "Gripper is not open after cancellation.",
+                    "Transfer recovery failed. Check Isaac before continuing.",
+                    "Isaac wall guard unavailable or changed (expected PID",
+                    "Wall guard lost during execution.",
+                    "Isaac wall guard stopped or stale.",
+            )):
+                raise ResetRequired(reply.message)
             block = fields[:2] == ["isaac_ground_truth", "purple_block"]
             if (clearing or block) and reply.message.endswith(
                     "Transfer plan invalidated. Returned home with empty gripper."):
@@ -166,8 +179,10 @@ def check_hand(node, scene):
     state = call(node, scene, request).scene.robot_state
     joints = dict(zip(state.joint_state.name, state.joint_state.position))
     angle = joints.get("robotiq_85_left_knuckle_joint", math.inf)
+    if not math.isfinite(angle):
+        raise SystemExit("Missing or invalid gripper feedback. Check Isaac.")
     if state.attached_collision_objects or not abs(angle) < 0.02:
-        raise SystemExit("Expected an open, empty gripper. Check Isaac.")
+        raise ResetRequired("Expected an open, empty gripper. Check Isaac.")
 
 
 def original_scene(node):

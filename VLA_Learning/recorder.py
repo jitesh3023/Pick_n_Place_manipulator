@@ -218,8 +218,9 @@ def instructions_for(target):
     return phrases
 
 
-def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=None, max_failures=MAX_FAILURES):
-    failures = attempts = 0
+def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=None, max_failures=MAX_FAILURES,
+                    auto_reset=False):
+    failures = attempts = resets = 0
     remaining = list(remaining or [])
     regions = []
     while saved < count:
@@ -238,16 +239,28 @@ def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=Non
         frames = {}
         node = rclpy.create_node("recorder")
         try:
-            collect.run(node, record(node, frames), region=region, target=target)
-            samples = demonstration(frames)
-        except collect.AttemptFailed as exc:
+            try:
+                collect.run(node, record(node, frames), region=region, target=target)
+                samples = demonstration(frames)
+            finally:
+                node.destroy_node()
+        except (collect.AttemptFailed, collect.ResetRequired) as exc:
+            reset = isinstance(exc, collect.ResetRequired)
+            if reset and (not auto_reset or target != "empty_table" or not rclpy.ok()):
+                raise
             failures += 1
             print(f"Discarded ({failures}/{max_failures} consecutive): {exc}", flush=True)
             if failures >= max_failures:
                 raise SystemExit(f"Stopped after {failures} consecutive failures. Saved {saved}/{count}.")
+            if reset:
+                if resets >= 2:
+                    raise SystemExit(f"Two resets without a saved episode. Check Isaac. Saved {saved}/{count}.")
+                resets += 1
+                frames.clear()
+                print(f"Resetting Isaac ({resets}/2 since last save). Saved {saved}/{count}.", flush=True)
+                from cloud.task_cli import reset_for_recording
+                reset_for_recording()
             continue
-        finally:
-            node.destroy_node()
         # Use every phrasing once per shuffled cycle of verified episodes.
         if not remaining:
             remaining = list(instructions_for(target))
@@ -259,7 +272,7 @@ def record_episodes(count, dataset, target="red_cube", *, saved=0, remaining=Non
         dataset.save_episode()
         regions.remove("interior" if region == "original" else region)
         saved += 1
-        failures = 0
+        failures = resets = 0
         print(f"Saved {saved}/{count} ({len(samples)} frames).", flush=True)
         del samples, sample
     print(f"Completed {saved} episodes. Attempts this session: {attempts}.")
@@ -271,6 +284,8 @@ def main():
     parser.add_argument("--resume", type=Path, metavar="DATASET", help="Append to a local recording")
     parser.add_argument("--max-failures", type=int, default=MAX_FAILURES,
                         help="Stop after this many consecutive retryable discards (default: 3)")
+    parser.add_argument("--auto-reset", action="store_true",
+                        help="Restart the managed Isaac scene after interrupted table clears")
     args = parser.parse_args()
     if args.max_failures < 1:
         parser.error("--max-failures must be positive")
@@ -292,6 +307,10 @@ def main():
         else:
             print(f"Recording {target} transfers into the green bin.")
         prompt = "How many successful episodes? "
+    if args.auto_reset:
+        if target != "empty_table":
+            parser.error("--auto-reset requires empty_table")
+        print("Automatic reset enabled. Interrupted clears may restart the sim tmux windows.")
     answer = input(prompt).strip()
     if not answer.isdecimal() or int(answer) < 1:
         raise SystemExit("Enter a positive whole number.")
@@ -314,7 +333,7 @@ def main():
             if dataset.meta.total_episodes != saved:
                 raise SystemExit("Episode count changed. Check for another recorder.")
             record_episodes(count, dataset, target, saved=saved, remaining=remaining,
-                            max_failures=args.max_failures)
+                            max_failures=args.max_failures, auto_reset=args.auto_reset)
         finally:
             dataset.finalize()
     finally:

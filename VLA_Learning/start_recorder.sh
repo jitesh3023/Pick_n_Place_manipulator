@@ -12,6 +12,8 @@ exec /workspace/envs/pick/bin/python -Bu -c '
 # from the pick environment, which requires a different huggingface-hub.
 import lerobot.utils.import_utils as deps
 deps._transformers_available = False
+import sys
+sys.path.append("..")  # shared cloud.task_cli simulator reset
 import recorder
 recorder.main()
 ' "$@"

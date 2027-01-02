@@ -10,7 +10,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--usd", default=str(DEFAULT_USD))
 args, _ = ap.parse_known_args()
 
-app = SimulationApp({"headless": True})
+app = SimulationApp({"headless": True, "limit_cpu_threads": 12})
 
 # The ROS 2 bridge must finish starting (app.update) before the stage is opened,
 # otherwise Isaac Sim 6.0 segfaults in omni.graph.core while loading this scene.
@@ -74,7 +74,9 @@ timeline.play()
 print("=== PLAYING (Ctrl+C to stop) ===", flush=True)
 
 object_node = randomize_object.start() if guard else None
-last = time.time()
+last = time.monotonic()
+window_start = last
+window_sim = timeline.get_current_time()
 heartbeat = last_step = 0
 try:
     while app.is_running():
@@ -91,9 +93,15 @@ try:
             if guard.steps > last_step and time.monotonic() - heartbeat > .2:
                 publish_status("active")
                 heartbeat, last_step = time.monotonic(), guard.steps
-        if time.time() - last > 10:
-            print(f"sim time {timeline.get_current_time():.1f} s", flush=True)
-            last = time.time()
+        now = time.monotonic()
+        if now - last > 10:
+            sim = timeline.get_current_time()
+            print(f"sim time {sim:.1f} s", flush=True)
+            last = now
+            elapsed = now - window_start
+            if elapsed >= 120:
+                print(f"=== Isaac speed: {(sim - window_sim) / elapsed:.3f}x over {elapsed:.1f}s ===", flush=True)
+                window_start, window_sim = now, sim
 except KeyboardInterrupt:
     pass
 if guard:

@@ -71,8 +71,21 @@ def restart_window(name, package):
 
 
 def restart(clock_active):
+    with open("/tmp/ur5e-pick-cli.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another task or reset is in progress.") from None
+        _restart_windows(clock_active)
+
+
+def _restart_windows(clock_active):
     # Verify the project processes before sending Ctrl+C to any pane.
     panes = {}
+    # A window launched with a command exits on Ctrl+C. Its bash process
+    # may still be cleaning up after the child stops and cannot accept input.
+    dedicated = set(tmux("list-panes", "-s", "-t", "=sim", "-F",
+                         "#{?pane_start_command,#{pane_id},}").splitlines())
     for row in tmux("list-panes", "-s", "-t", "=sim", "-F",
                     "#{window_name} #{pane_id} #{pane_pid}").splitlines():
         name, pane, pid = row.rsplit(" ", 2)
@@ -104,7 +117,7 @@ def restart(clock_active):
             print("Stopping", name, flush=True)
             tmux("send-keys", "-t", pane, "C-c")
             deadline = time.monotonic() + 60
-            while any(map(running, matches)):
+            while any(map(running, matches)) or (pane in dedicated and running(pid)):
                 if time.monotonic() > deadline:
                     raise RuntimeError(f"{name} did not stop. Check tmux before restarting.")
                 time.sleep(.5)
@@ -330,6 +343,30 @@ class Robot:
                     print("Reset cancelled.")
             else:
                 print(HELP)
+
+
+def reset_for_recording():
+    """Restart the verified default Isaac stack, without reading terminal input."""
+    robot = Robot()
+    try:
+        restart(robot.clock_active)
+        print("Isaac clock running. Waiting for controllers and recording services.", flush=True)
+        deadline = time.monotonic() + 180
+        required = {"arm_controller", "gripper_controller", "joint_state_broadcaster"}
+        while rclpy.ok() and time.monotonic() < deadline:
+            if (robot.pick.wait_for_service(timeout_sec=2)
+                    and robot.scene.wait_for_service(timeout_sec=2)
+                    and required <= robot.active_controllers()
+                    and robot.clock_active(3)):
+                # collect.run checks the hand and regional service before randomizing.
+                print("Isaac ready. Retrying the unsaved episode.", flush=True)
+                return
+            time.sleep(1)
+        raise RuntimeError("Controllers or recording services did not become ready.")
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Automatic reset failed. Check Isaac before resuming. {exc}") from exc
+    finally:
+        robot.node.destroy_node()
 
 
 if __name__ == "__main__":
